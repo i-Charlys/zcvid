@@ -1,0 +1,1478 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[french]{babel}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{hyperref}
+\newtheorem{theorem}{Théorème}
+\newtheorem{lemma}{Lemme}
+\newtheorem{corollary}{Corollaire}
+\title{Points fixes linéaires--gloutons : existence et unicité}
+\date{29 novembre 2026}
+\begin{document}
+\maketitle
+
+Il s'agit d'un manuscrit de recherche en cours. La caractérisation par
+points fixes est formalisée dans les deux sens sur les réels dans Lean 4.
+La réciproque produit un contre-exemple de rang un de norme arbitrairement
+petite, pour chaque échec de l'augmentation et chaque départage fixé.
+L'originalité bibliographique et l'importance du résultat restent à établir.
+Une caractérisation plus générale des directions positives de rang un
+est démontrée à la fin du document. Elle s'applique à toute famille de
+faisabilité sur un ensemble fini, sans hypothèse d'hérédité.
+Pour les ensembles indépendants d'un graphe, une seconde caractérisation
+porte sur l'unicité universelle : elle équivaut à l'égalité des poids de
+la direction aux deux extrémités de chaque arête.
+Cette caractérisation est ensuite étendue aux directions matricielles
+positives semi-définies de rang quelconque, même à coefficients signés :
+les lignes doivent être identiques aux extrémités de chaque arête.
+Sur le chemin à trois sommets, un critère algébrique à une seule échelle
+fixée est également établi pour toutes les matrices symétriques
+contractantes, sans supposer leur positivité semi-définie.
+La classification positive semi-définie est finalement étendue à la
+condition spectrale $0\preceq M\prec I$, sans borne sur les sommes de lignes,
+puis démontrée à échelle spectrale fixée pour toute paire de sommets
+universels, tout graphe complet $K_n$ et toute étoile $K_{1,m}$ sous un
+départage quelconque.
+
+Soit $\mathcal I$ une famille non vide de parties d'un ensemble fini $E$,
+stable par passage aux sous-ensembles. Fixons un ordre total de départage.
+Pour un vecteur $y$, le glouton parcourt $E$ par $y_i$ décroissant,
+départage les égalités selon cet ordre, et ajoute chaque élément si le
+choix demeure dans $\mathcal I$. L'opérateur $H_{\mathcal I}(y)$ conserve
+les coordonnées de $y$ sur le choix obtenu et annule les autres.
+
+\begin{theorem}
+Les propriétés suivantes sont équivalentes.
+\begin{enumerate}
+\item $(E,\mathcal I)$ est un matroïde.
+\item Pour tout $b>0$ et toute matrice symétrique positive semi-définie $M$
+à coefficients non négatifs et $\|M\|_\infty<1$, il existe $x$ tel que
+$x=H_{\mathcal I}(Mx+b)$.
+\item Pour tout $b>0$ et tout $u>0$ tel que $\|uu^\top\|_\infty<1$,
+il existe $x$ tel que $x=H_{\mathcal I}(uu^\top x+b)$.
+\end{enumerate}
+Lorsque $\mathcal I$ n'est pas un matroïde, le contre-exemple à la
+troisième propriété peut être choisi rationnel, de norme arbitrairement
+petite, pour n'importe quel ordre de départage fixé.
+\end{theorem}
+
+\begin{proof}[Existence sur un matroïde]
+Posons $A=I-M$ et minimisons
+$E(x)=\tfrac12x^\top A x-b^\top x$
+sur les $x\geq0$ dont le support appartient à $\mathcal I$.
+Puisque $\|M\|_\infty<1$ et $M$ est symétrique, $A$ est positive définie.
+L'ensemble admissible est fermé et l'énergie coercive.
+Choisissons un minimum global dont le support $B$ est lexicographiquement
+maximal selon le départage. Il existe un tel minimum puisque chaque
+cône de coordonnées admet un minimum unique et les cônes sont en nombre fini.
+
+Le support $B$ est maximal dans $\mathcal I$. Sinon, ajouter une petite
+coordonnée en un élément augmentable fait décroître l'énergie, car
+$(Mx+b)_j>0$. Ainsi $B$ est une base.
+Pour $i\in B$, la stationnarité donne $x_i=y_i$ avec $y=Mx+b$.
+Si $i\in B$, $j\notin B$ et $B-i+j$ est une base, le vecteur
+$x'=x+x_i(e_j-e_i)$ est admissible et
+\[
+ E(x')-E(x)
+ =x_i(x_i-y_j)
+ +\frac{x_i^2}{2}(2M_{ij}-M_{ii}-M_{jj}).
+\]
+La positivité semi-définie de $M$ rend le second terme non positif.
+Ainsi $y_j\leq y_i$. En cas d'égalité, $j$ ne peut précéder $i$
+dans le départage, sinon $x'$ serait soit un meilleur minimum, soit
+un minimum dont le support est préféré.
+
+Ces comparaisons d'échange impliquent que $B$ est la base gloutonne
+pour $y$. En effet, au premier désaccord entre $B$ et le glouton,
+celui-ci ajoute un élément $j\notin B$. Le circuit fondamental de $j$
+par rapport à $B$ contient un élément $i\in B$ postérieur à $j$ dans
+l'ordre de traitement. Sinon ce circuit serait déjà contenu dans le
+préfixe indépendant augmenté de $j$. En supprimant cet $i$, on obtient
+un échange qui contredit les comparaisons précédentes.
+Donc $x=H_{\mathcal I}(Mx+b)$.
+\end{proof}
+
+Le passage de la deuxième à la troisième propriété est immédiat.
+Nous prouvons la réciproque par contraposée.
+
+\begin{lemma}
+Si $\mathcal I$ n'est pas un matroïde, il existe deux ordres de traitement
+qui ne diffèrent que par l'échange de deux éléments consécutifs $p,q$,
+et dont les sorties gloutonnes diffèrent sur un élément distinct de $p,q$.
+\end{lemma}
+\begin{proof}
+Supposons que chaque échange consécutif ne modifie la sortie que sur
+les deux éléments échangés. Les préfixes sont identiques.
+Par hérédité, si la sortie change, les deux éléments étaient ajoutables
+séparément au préfixe mais pas ensemble. L'échange remplace donc $p$ par $q$.
+
+Fixons des poids non négatifs et un ordre $\sigma$ décroissant.
+Pour toute partie faisable $C$, étendons-la en une partie maximale $B$.
+Déplaçons, un à un, les éléments de $B$ en tête de $\sigma$, en conservant
+l'ordre relatif à l'intérieur de $B$ et de son complément.
+Chaque échange rencontré fait remonter un élément $q\in B$ devant un
+élément $p\notin B$ initialement antérieur, donc de poids au moins égal.
+Selon l'hypothèse, le poids de la sortie gloutonne ne peut augmenter.
+À la fin, la sortie vaut $B$.
+Le glouton initial a donc un poids au moins égal à celui de $C$.
+Le théorème classique de caractérisation de Rado--Edmonds implique que
+$\mathcal I$ est un matroïde, contradiction.
+\end{proof}
+
+\begin{proof}[Contre-exemple de rang un]
+Prenons l'échange fourni par le lemme, et notons $S$ la sortie avant
+l'échange et $T$ celle après. En inversant le sens de l'échange au besoin,
+il existe $k\in S\setminus T$ distinct de $p,q$.
+Tous les éléments avant $p,q$ restent identiques dans les deux sorties.
+
+Posons $n=|E|$. Choisissons des poids entiers $w_i\in[1,n+1]$ qui
+reproduisent strictement l'ordre initial, sauf $w_p=w_q$.
+Choisissons des pentes positives $v_p=1$, $v_q=2$, $v_k=16n^2$,
+et $v_i=1$ pour les autres éléments.
+Alors
+\[
+ \sum_{i\in S}v_iw_i>\sum_{i\in T}v_iw_i.
+\]
+Le terme perdu en $k$ dépasse la somme de toutes les contributions
+possibles de signe opposé.
+
+Posons $u=hv$ avec $h>0$ rationnel suffisamment petit, puis
+\[
+ L=\sum_{i\in S}u_iw_i,\qquad
+ R=\sum_{i\in T}u_iw_i,\qquad
+ \tau=\frac{L+R}{2},\qquad
+ b_i=w_i-u_i\tau,\qquad M=uu^\top.
+\]
+Lorsque $h$ tend vers zéro, $b$ demeure strictement positif
+et $\|M\|_\infty$ tend vers zéro.
+
+Dans un éventuel point fixe, $t=u^\top x$ donne les scores
+$y_i=w_i+u_i(t-\tau)$.
+Pour toute branche $D$, la matrice $I-DM$ possède un inverse positif
+par série de Neumann. Ainsi $x\geq0$ et
+$\|x\|_\infty\leq \|b\|_\infty/(1-\|M\|_\infty)$.
+Par conséquent $t=O(h)$, $\tau=O(h)$, et tous les déplacements de scores
+par rapport à $w$ sont uniformément $O(h^2)$.
+Pour $h$ assez petit, aucun ordre de scores stricts de $w$ ne change.
+Seule la paire $p,q$ peut s'inverser. Comme $u_q>u_p$, le support obtenu
+est $S$ pour $t<\tau$, et $T$ pour $t>\tau$.
+À l'égalité le départage donne l'une de ces deux sorties.
+
+Si le support est $S$, la cohérence scalaire impose
+\[
+ t=\sum_{i\in S}u_i b_i+\left(\sum_{i\in S}u_i^2\right)t.
+\]
+En notant $c_S=\sum_{i\in S}u_i^2<1$, on obtient
+$(1-c_S)(t-\tau)=L-\tau>0$, donc $t>\tau$.
+La branche $S$ est donc impossible.
+Pour $T$, la même équation donne
+$(1-c_T)(t-\tau)=R-\tau<0$, donc $t<\tau$.
+La branche $T$ est impossible, y compris aux égalités.
+Il n'existe aucun point fixe.
+\end{proof}
+
+La construction donne une obstruction explicite pour chaque échange
+consécutif qui change une décision ultérieure. Ce mécanisme dépend
+d'une discontinuité de la sortie gloutonne au franchissement d'une égalité.
+La partie énergétique s'appuie sur la propriété classique des circuits
+fondamentaux des matroïdes.
+
+Pour rendre l'argument asymptotique effectif, on peut prendre
+$h\leq1/(100n\sum_i v_iw_i)$ puis diminuer $h$ autant que souhaité.
+On a $\sum_i u_i\leq1/(100n)$,
+$\|M\|_\infty\leq1/(10000n^2)$ et $\tau\leq1/(100n)$.
+Puisque $\|b\|_\infty\leq n+1$, tout candidat satisfait
+$0\leq t\leq(n+1)/(100n(1-1/10000))<1/25$.
+Il en résulte $|y_i-w_i|<1/1000$, ce qui préserve tous les écarts
+stricts entiers entre les $w_i$.
+
+\paragraph{Vérification.}
+Le script \texttt{check\_matroid\_fixed\_point.py} énumère toutes les
+familles héréditaires non vides sur un ensemble étiqueté d'au plus cinq
+éléments. Le test d'augmentation des matroïdes est indépendant de la
+recherche d'échanges consécutifs.
+Pour chacun des 7276 systèmes non matroïdaux obtenus, le script construit
+un couplage rationnel de rang un et vérifie toutes ses branches faisables
+contre le glouton normal. Tous échouent à avoir un point fixe.
+Les 497 matroïdes passent le critère d'échange. Ces résultats finis
+complètent les preuves et leur portée est celle des tailles testées.
+Les lemmes scalaires qui excluent les deux branches et déterminent le sens
+du franchissement sont mécanisés, sans \texttt{sorry}, dans
+\texttt{ZcvidRankOneObstruction.lean}. La caractérisation générale est
+mécanisée dans \texttt{ZcvidNonmatroidFixedPoint.lean}, sous le nom
+\texttt{augmentation\_iff\_universal\_rankOne\_fixed\_point}.
+Sa propriété universelle utilise la borne normalisée $1/2$ sur les
+sommes absolues de lignes. L'existence est valable sous la borne $1$,
+et la réciproque donne une obstruction sous toute borne strictement
+positive, ce qui justifie les équivalences annoncées ci-dessus.
+Le sens d'existence est le théorème
+\texttt{matroid\_greedy\_fixed\_point} du fichier
+\texttt{ZcvidMatroidFixedPoint.lean}. Son énoncé accepte même $b\geq0$.
+Il utilise directement les axiomes du type \texttt{Matroid} de Mathlib,
+un ordre de départage énumérant les éléments une fois, le tri fusion
+selon les scores et le parcours séquentiel de faisabilité.
+L'optimalité du support et la compacité du domaine invariant sont
+démontrées dans les dépendances de ce théorème.
+Le script \texttt{verify\_greedy\_research.py} recompile les vingt-trois modules
+de recherche, vérifie leur audit d'axiomes et relance les neuf
+expériences exactes. Mathlib v4.36.0 et ses modules compilés doivent être
+présents dans \texttt{proofs/.mathlib4}.
+
+\paragraph{Contexte bibliographique.}
+La projection euclidienne exacte sur les supports d'un matroïde par
+glouton est explicitement décrite dans la section III-A de
+A. Kyrillidis et V. Cevher,
+\emph{Combinatorial Selection and Least Absolute Shrinkage via the CLASH Algorithm}
+(ISIT 2012), \url{https://arxiv.org/abs/1203.2936}.
+Pour $y>0$, minimiser la distance carrée revient à maximiser
+$\sum_{i\in S}y_i^2$. Le glouton utilise le même ordre pour $y_i$ et $y_i^2$.
+Ainsi $H_{\mathcal I}(y)$ sélectionne une projection euclidienne exacte
+sur l'ensemble admissible lorsque $\mathcal I$ est un matroïde.
+
+Les conditions de stationnarité exprimées comme points fixes de
+projections sur des supports clairsemés sont étudiées par
+A. Beck et Y. Eldar, \emph{Sparsity Constrained Nonlinear Optimization:
+Optimality Conditions and Algorithms}, SIAM Journal on Optimization
+23 (2013), 1480--1509, \url{https://arxiv.org/abs/1203.4580}.
+Notre argument d'existence sur un matroïde est une application de la
+même méthode de majoration quadratique, avec traitement explicite des
+égalités de scores et des directions de courbure nulle.
+En effet, pour $y=Mx+b$,
+\[
+ E(z)-E(x)=\tfrac12\bigl(\|z-y\|^2-\|x-y\|^2\bigr)
+           -\tfrac12(z-x)^\top M(z-x).
+\]
+Il convient donc de situer l'existence dans ce cadre classique.
+La réciproque constructive utilisant un couplage de rang un demande
+un audit bibliographique distinct.
+
+Le comportement du glouton des matroïdes sous transpositions consécutives
+est classique. Il est notamment utilisé dans la section 3 de
+M. Beck, C. Klivans et D. Ross,
+\emph{A matroidal twist on a formula of Brion},
+Advances in Geometry 26 (2026), 467--486,
+\url{https://doi.org/10.1515/advgeom-2026-0018}.
+Ce travail ne constitue pas une preuve de nouveauté de la
+caractérisation par points fixes proposée ici.
+
+Les liens entre glouton matroïdal, substituabilité et existence
+d'équilibres sont notamment étudiés par Y. Yokoi,
+\emph{Matroidal Choice Functions}, SIAM Journal on Discrete Mathematics
+33 (2019), 1712--1724, \url{https://doi.org/10.1137/17M1138121}.
+Ce travail porte sur des fonctions de choix de sous-ensembles disponibles.
+La présente équation réinjecte aussi les amplitudes réelles conservées
+par le choix dans un opérateur affine. Cette différence de formulation
+demande une comparaison des preuves et ne démontre aucune nouveauté.
+
+\paragraph{Formalisation sur les réels.}
+La bibliothèque Mathlib est épinglée à la version v4.36.0,
+commit \texttt{fc4f59e577feb1a4956671bc04ac18aaaf8cd842}.
+Le fichier \texttt{ZcvidRealFixedPoint.lean} vérifie l'identité énergétique
+et le théorème suivant pour une matrice réelle positive semi-définie $M$.
+Soit $K$ un ensemble compact non vide et $H$ une fonction telle que,
+pour tout $x\in K$, $H(Mx+b)$ appartienne à $K$ et minimise exactement
+la distance à $Mx+b$ sur $K$. Alors il existe $z\in K$ vérifiant
+$H(Mz+b)=z$. Aucune continuité de $H$ ni convexité de $K$ n'est requise.
+
+La preuve mécanisée prend un minimum global $x$ de l'énergie sur $K$
+et pose $z=H(Mx+b)$. La minimalité énergétique, la propriété de projection
+et l'identité énergétique imposent
+$(z-x)^\top M(z-x)=0$. La positivité semi-définie donne
+$M(z-x)=0$. Ainsi $Mz+b=Mx+b$ et $H(Mz+b)=z$.
+Ce traitement des directions de courbure nulle couvre les égalités
+de projection, quel que soit le choix déterministe du sélecteur.
+Le raccordement est mécanisé dans deux modules supplémentaires.
+\texttt{ZcvidMatroidGreedy.lean} implémente le parcours de faisabilité,
+prouve ses invariants puis sa dominance en cardinalité sur chaque préfixe.
+L'inégalité d'Abel de Mathlib donne ensuite l'optimalité pondérée.
+Le tri fusion permet d'appliquer cette preuve aux scores dépendant de $x$.
+Le passage aux scores carrés conserve l'ordre des scores non négatifs,
+y compris les égalités.
+
+\texttt{ZcvidRealFixedPoint.lean} construit une union finie de boîtes de
+coordonnées pour les supports admissibles, en démontre la compacité
+et vérifie l'invariance sous $Mx+b$ et la sélection du support.
+Enfin \texttt{ZcvidMatroidFixedPoint.lean} assemble la preuve d'existence.
+Son hypothèse numérique prend la forme
+$\sum_j M_{ij}\leq r<1$ pour chaque ligne. Un rayon explicite
+\[
+ R=\frac{1+\sum_i|b_i|}{1-r}
+\]
+fournit l'ensemble compact invariant.
+L'audit du théorème final ne contient que les axiomes fondamentaux
+standards de Lean, \texttt{propext}, \texttt{Classical.choice} et
+\texttt{Quot.sound}. Aucun axiome supplémentaire n'est déclaré.
+
+\paragraph{Réduction constructive sur les réels.}
+Le module \texttt{ZcvidRealRankOneObstruction.lean} formalise maintenant
+le passage d'une obstruction locale de scores à une absence globale de
+point fixe. Il s'applique à un sélecteur déterministe quelconque
+$S(y)$ à valeurs dans les parties de l'ensemble fini.
+Pour $M=uu^\top$, le problème vectoriel est exactement équivalent à
+\[
+ t=\sum_{i\in S(b+ut)}u_i(b_i+u_i t).
+\]
+Si $u,b\geq0$ et $C=\sum_i u_i^2<1$, tout point fixe satisfait la borne
+\[
+ 0\leq t\leq\frac{\sum_i u_i b_i}{1-C}.
+\]
+L'équivalence vectorielle et cette borne sont mécanisées pour toutes
+les dimensions finies, sans supposer l'inversibilité d'une branche.
+
+Le théorème \texttt{arbitrarily\_small\_rankOne\_obstruction} prend des
+poids $1\leq w_i\leq W$, avec $w_p=w_q$, des pentes $v_i>0$ et
+$v_p<v_q$, et deux supports $S,T$ tels que
+$\sum_{i\in S}v_iw_i>\sum_{i\in T}v_iw_i$.
+Son hypothèse locale demande que, dans une boule de rayon
+$0<\delta\leq1$ autour de $w$, le sélecteur retourne $S$ lorsque
+$y_q\leq y_p$, ou $T$ lorsque $y_p\leq y_q$.
+Aux égalités, l'un des deux cas suffit.
+Pour chaque $\rho>0$, il construit $u_i>0$, $b_i>0$ et une matrice
+$uu^\top$ positive semi-définie dont toutes les sommes absolues de lignes
+sont strictement inférieures à $\min(\rho,1/2)$, sans point fixe réel.
+La formule du second membre est
+\[
+ u=hv,\qquad
+ \tau=\frac{\sum_{i\in S}u_iw_i+\sum_{i\in T}u_iw_i}{2},
+ \qquad b_i=w_i-u_i\tau .
+\]
+La preuve choisit explicitement $h>0$ et contrôle uniformément tous
+les déplacements de scores des points fixes candidats.
+Le raccordement est entièrement mécanisé dans trois modules.
+\texttt{ZcvidGreedyExchange.lean} transforme un échec d'augmentation
+en une transposition consécutive qui change une décision ultérieure.
+La preuve relie deux ordres dont les sorties ont des cardinalités
+différentes et utilise la génération des permutations par transpositions
+consécutives. Elle construit ensuite des pentes positives qui séparent
+strictement les deux signaux pondérés.
+\texttt{ZcvidGreedyScoreWall.lean} construit les poids entiers à égalité
+unique et prouve que toute perturbation de taille inférieure à $1/4$
+conserve l'un des deux ordres, quel que soit le départage initial.
+\texttt{ZcvidNonmatroidFixedPoint.lean} assemble ces constructions,
+produit l'obstruction sous toute borne $\rho>0$, puis prouve l'équivalence
+entre augmentation et solvabilité universelle pour les couplages positifs
+de rang un. L'audit des théorèmes finaux ne contient que
+\texttt{propext}, \texttt{Classical.choice} et \texttt{Quot.sound}.
+La formulation rationnelle du contre-exemple est justifiée par les
+formules explicites du manuscrit et les expériences exactes. Le théorème
+Lean général porte sur des vecteurs réels, sans conclusion séparée de
+rationalité.
+
+\paragraph{Calcul exact en rang un.}
+Le rang un permet aussi de décider l'existence sans hypothèse matroïdale.
+\begin{corollary}
+Soient $u,b\geq0$ avec $\sum_i u_i^2<1$, et un glouton de faisabilité
+déterministe sur $n$ éléments, avec départage fixé.
+Tous les points fixes de $x=H(uu^\top x+b)$ appartiennent à une liste
+explicite d'au plus $2n^2+4$ vecteurs.
+Pour des données rationnelles et un oracle de faisabilité, cette liste
+et tous les points fixes se calculent avec un nombre polynomial
+d'opérations rationnelles et d'appels à l'oracle. Les tailles binaires
+des rationnels intermédiaires sont polynomiales dans celle des données.
+Ni l'hérédité ni l'augmentation ne sont nécessaires à ce corollaire.
+\end{corollary}
+\begin{proof}
+Posons
+\[
+ T=\frac{\sum_i u_i b_i}{1-\sum_i u_i^2}.
+\]
+Tout point fixe donne un signal $t=u^\top x\in[0,T]$.
+Les scores $b_i+u_i t$ ne changent d'ordre qu'aux valeurs
+\[
+ \frac{b_j-b_i}{u_i-u_j}\quad (u_i\ne u_j).
+\]
+Formons l'ensemble fini $W$ de ces valeurs et de $0,T$.
+Il contient au plus $n^2+2$ éléments. Prenons comme échantillons tous
+les éléments de $W$ et les milieux de deux éléments consécutifs.
+Pour chaque $t\in[0,T]$, un échantillon possède exactement les mêmes
+comparaisons de scores, y compris les égalités. Il donne donc le même
+ordre trié et le même support glouton $D$.
+Sur cette branche, l'unique signal possible est
+\[
+ t_D=\frac{\sum_{i\in D}u_i b_i}{1-\sum_{i\in D}u_i^2}.
+\]
+On note $S(y)$ le support retourné par le glouton et on teste exactement
+si $t_D=\sum_{i\in S(b+ut_D)}u_i(b_i+u_i t_D)$.
+Si oui, conserver les scores sur ce support donne un point fixe.
+Chaque point fixe est retrouvé de cette manière. Il y a au plus
+$2|W|\leq2n^2+4$ échantillons. Les tris, les parcours et les formules
+rationnelles utilisent un nombre polynomial d'opérations.
+Pour les tailles binaires, chaque racine utilise deux différences et
+une division, et chaque signal candidat utilise des sommes d'au plus
+$n$ produits et une division. Aucun enchaînement itératif de mises au
+carré ou de divisions ne peut produire une croissance exponentielle.
+\end{proof}
+
+Le module \texttt{ZcvidRankOneSearch.lean} formalise la couverture des
+intervalles entre croisements, l'invariance du tri et du parcours,
+l'équivalence exacte entre existence et validation d'un candidat,
+ainsi que la borne $2n^2+4$ sur une liste contenant tous les points fixes.
+Les théorèmes exportés sont \texttt{rankOne\_finite\_search},
+\texttt{polynomial\_sample\_bound} et
+\texttt{polynomial\_fixed\_point\_cover}. Leur audit ne contient que les
+trois axiomes fondamentaux standards déjà cités. L'analyse du coût
+binaire est rédigée ici et n'est pas formalisée dans un modèle de machine.
+
+Le programme rationnel \texttt{check\_rank\_one\_search.py} applique cette
+méthode et la compare à une énumération indépendante de tous les supports
+sur 2650 instances. Les cas couvrent tous les systèmes héréditaires
+jusqu'à quatre éléments avec plusieurs données, des oracles non
+héréditaires, les scores nuls et un ensemble de base vide. Un cas de triple égalité
+possède un point fixe supplémentaire exactement sur le croisement,
+ce qui vérifie la nécessité d'échantillonner aussi les murs.
+La réduction à une dimension et l'énumération d'arrangements sont des
+méthodes classiques. L'intérêt de ce corollaire est sa portée exacte
+pour le glouton avec rétroaction, sans revendication d'originalité.
+
+\paragraph{Classification pour un couplage fixé sur le chemin à trois sommets.}
+Le théorème principal quantifie sur tous les vecteurs de couplage $u$.
+Le cas d'un couplage fixé peut déjà présenter une autre structure.
+Considérons le chemin $0$--$1$--$2$, dont les supports gloutons maximaux
+sont $\{0,2\}$ et $\{1\}$. Le départage est $0$, puis $1$, puis $2$.
+\begin{theorem}
+Soit $u=(a,c,b)>0$ avec $a+c+b<1$, et $M=uu^\top$.
+L'équation $x=H(Mx+\beta)$ possède un point fixe pour tout
+$\beta>0$ si et seulement si
+\[
+ c\leq\min(a,b)\quad\hbox{ou}\quad a+b\leq c.
+\]
+Dans la région $\min(a,b)<c<a+b$, une entrée strictement positive
+sans point fixe se construit par des formules rationnelles en $a,b,c$.
+\end{theorem}
+\begin{proof}
+Écrivons $\beta=(l,m,r)$ et définissons les deux seuls signaux candidats
+\[
+ t_L=\frac{al+br}{1-a^2-b^2},\qquad
+ t_C=\frac{cm}{1-c^2}.
+\]
+Tous les dénominateurs sont positifs. Le glouton choisit les feuilles
+exactement lorsque
+\[
+ m+ct\leq l+at\quad\hbox{ou}\quad m+ct<r+bt.
+\]
+Cette règle inclut le départage fixé.
+
+Si $c\leq\min(a,b)$ et le centre est rejeté au signal $t_C$, une feuille
+possède un score au moins aussi grand. La somme pondérée des scores
+des deux feuilles dépasse alors strictement $t_C$, car l'autre feuille
+a un score et un poids strictement positifs. Ainsi $t_L>t_C$.
+Les différences entre le score du centre et ceux des feuilles sont
+décroissantes en $t$. Le rejet du centre reste donc valable en $t_L$,
+qui donne un point fixe. Si le centre est accepté en $t_C$, celui-ci
+donne directement un point fixe.
+
+Si $c\geq a+b$ et les feuilles sont rejetées en $t_L$, le score du
+centre domine les leurs. Son signal pondéré dépasse strictement $t_L$,
+donc $t_C>t_L$. Les différences de scores sont maintenant croissantes,
+et le centre reste choisi en $t_C$. Sinon $t_L$ était déjà un point fixe.
+
+Pour la réciproque, supposons d'abord $a<c<a+b$ et posons
+\[
+ d=1-c(a+b),\quad
+ C_a=\frac{1-a(a+b)}d,\quad C_b=\frac{1-b(a+b)}d,\quad
+ A=\frac{1-ac}{1-c^2}.
+\]
+Ces quantités sont positives et
+\[
+ C_a-A=\frac{(c-a)(a+b-c)}{d(1-c^2)}>0.
+\]
+Choisissons $q=(C_a+A)/(2C_a)\in(0,1)$ et
+$\beta=(qC_a,1,qC_b)>0$.
+Au signal des feuilles, $t_L=q(a+b)/d$, les deux feuilles ont le
+score $q/d$ et le centre a le score $q/d+1-q$. Les feuilles sont donc
+strictement rejetées. Au signal du centre, $t_C=c/(1-c^2)$, la feuille
+$0$ dépasse strictement le centre puisque $qC_a>A$. Le centre est donc
+strictement rejeté aussi. Aucun des deux supports ne donne de point fixe.
+Si $b<c<a+b$, la construction symétrique utilise
+$B=(1-bc)/(1-c^2)$ et $q=(C_b+B)/(2C_b)$.
+\end{proof}
+
+Ce théorème, y compris son raccordement au tri fusion et au parcours
+glouton, est formalisé dans \texttt{ZcvidPathPhase.lean}, sous le nom
+\texttt{sorted\_path\_universal\_existence\_iff}. Il ne déclare aucun
+axiome supplémentaire et son audit ne contient aucun \texttt{sorryAx}.
+Le script \texttt{check\_path\_phase.py} compare le critère à une recherche
+polyédrique rationnelle indépendante sur 2734 triplets de paramètres.
+Les 1269 entrées explicites sans point fixe sont aussi vérifiées par
+le solveur complet de rang un.
+La portée de cette classification concerne ce chemin et l'hypothèse
+$a+c+b<1$. Elle ne résout pas la classification générale des couples
+matrice--graphe, ni la question de l'unicité pour toute entrée.
+
+\paragraph{Une obstruction échappant aux tests sur trois sommets.}
+Même la validité du critère précédent sur chaque sous-chemin induit
+ne suffit pas à garantir l'existence sur un graphe plus grand.
+Prenons le chemin $2$--$1$--$0$--$3$ avec départage $2,1,0,3$, et
+\[
+ u=\frac1{1000}(1,1,2,3),\qquad
+ w=(5,6,6,4),\qquad
+ \tau=\frac{35}{2000},\qquad \beta=w-u\tau.
+\]
+Toutes les entrées de $\beta$ sont strictement positives et
+$\|uu^\top\|_\infty=21/10^6$.
+Le système complet n'a aucun point fixe.
+Autour de $w$, seuls les sommets $1,2$ peuvent permuter.
+L'ordre $1,2,0,3$ donne le support $\{1,3\}$ de signal $18/1000$
+à l'égalité, et l'ordre $2,1,0,3$ donne $\{0,2\}$ de signal $17/1000$.
+Le seuil $\tau$ est strictement entre ces deux signaux, dans le sens
+qui exclut les deux branches. Le contrôle uniforme des scores de tout
+point fixe candidat exclut les autres ordres.
+
+Le sous-chemin $2$--$1$--$0$ a pour paramètres
+$(a,c,b)=(2,1,1)/1000$, et le sous-chemin $1$--$0$--$3$ a pour
+paramètres $(1,1,3)/1000$. Chacun vérifie $c\leq\min(a,b)$ et possède
+donc un point fixe pour toute entrée positive, avec les départages
+hérités du chemin complet. Les deux restrictions et la non-existence
+globale sont vérifiées dans \texttt{ZcvidPathFourObstruction.lean}.
+Ainsi, une caractérisation générale doit contrôler des changements
+de décisions qui se propagent au-delà des sous-chemins de trois sommets.
+
+\paragraph{Caractérisation d'une direction positive de rang un.}
+Fixons maintenant un vecteur $v>0$. Pour chaque ordre de traitement
+$\sigma=(e_1,\ldots,e_n)$ et chaque paire consécutive
+$p=e_k$, $q=e_{k+1}$ telle que $v_p<v_q$, notons $S$ la sortie du
+glouton dans cet ordre et $T$ sa sortie après échange de $p,q$.
+Pour $j=0,\ldots,n$, posons $F_j=\{e_1,\ldots,e_j\}$.
+La condition d'échange sur les préfixes est
+\begin{equation}\label{eq:prefix-condition}
+ \sum_{i\in S\cap F_j}v_i\leq\sum_{i\in T\cap F_j}v_i
+ \qquad\text{pour tout }j\ne k.
+\end{equation}
+Le préfixe $j=k$ coupe la paire échangée et est exclu.
+Les préfixes antérieurs donnent automatiquement l'égalité.
+La condition est imposée pour tous les ordres et toutes les paires
+consécutives de pentes strictement croissantes.
+
+\begin{theorem}
+Pour un glouton de faisabilité déterministe sur un ensemble fini et
+une direction $v>0$, les trois propriétés suivantes sont équivalentes.
+\begin{enumerate}
+\item La condition \eqref{eq:prefix-condition} est satisfaite.
+\item Il existe $\epsilon>0$ tel que, pour chaque $0<h<\epsilon$ et
+chaque $b>0$, l'équation $x=H(h^2vv^\top x+b)$ possède un point fixe.
+\item Pour tout $h>0$ tel que $h^2\sum_i v_i^2<1$ et tout $b>0$,
+l'équation $x=H(h^2vv^\top x+b)$ possède un point fixe.
+\end{enumerate}
+Si la condition échoue, des entrées positives sans point fixe existent
+pour des valeurs de $h$ arbitrairement petites, dans la direction
+exactement prescrite $v$.
+\end{theorem}
+
+\begin{proof}
+Pour la nécessité, supposons qu'un préfixe autorisé $F_j$ donne une
+différence strictement négative
+$D=\sum_{i\in T\cap F_j}v_i-\sum_{i\in S\cap F_j}v_i<0$.
+Prenons des scores de base strictement décroissants dans $\sigma$,
+sauf l'égalité $w_p=w_q$, avec des écarts d'au moins une unité ailleurs.
+Notons $G=\sum_{i\in T}v_iw_i-\sum_{i\in S}v_iw_i$.
+En ajoutant $K=(|G|+1)/(-D)>0$ à tous les scores du préfixe $F_j$,
+on conserve cet ordre et sa seule égalité, tandis que la différence de
+signaux devient $G+KD<0$. La paire $p,q$ est soit entièrement dans
+$F_j$, soit entièrement hors de $F_j$.
+La construction d'obstruction locale déjà démontrée, avec $u=hv$,
+fournit alors une entrée positive sans point fixe pour des valeurs
+de $h$ arbitrairement petites. Elle contredit la deuxième propriété.
+
+Pour la suffisance, fixons $u=hv$, $b\geq0$ et
+$C=\sum_i u_i^2<1$. Le signal scalaire est
+\[
+ R(t)=\sum_{i\in S(b+ut)}u_i(b_i+u_i t),\qquad t\geq0,
+\]
+où $S(y)$ est le support retourné par le glouton avec le départage fixé.
+Sur un intervalle où l'ordre des scores ne change pas, sa pente est
+$\sum_{i\in S}u_i^2\geq0$.
+
+Lors d'un échange de scores consécutifs égaux, seule une pente plus
+grande peut remonter lorsque $t$ augmente. L'inégalité d'Abel appliquée
+aux sommes de préfixes \eqref{eq:prefix-condition} donne un saut de
+signal non négatif. Le préfixe exclu ne contribue pas dans l'identité
+d'Abel, car son coefficient est $w_p-w_q=0$.
+
+Plusieurs scores peuvent s'égaler simultanément. Les ordres à comparer
+se relient par des transpositions d'inversions qui conservent les
+scores de base triés. Chaque inversion promeut une pente strictement
+plus grande. Si deux pentes sont égales et leurs scores coïncident,
+la stabilité du tri conserve leur départage. Le même argument traite
+donc les égalités multiples et la valeur exacte sur chaque mur.
+
+Les croisements sont en nombre fini. En comparant les extrémités de
+chaque intervalle sans croisement intérieur, puis en recollant ces
+comparaisons, on obtient la monotonie de $R$ sur $[0,+\infty)$.
+Posons
+\[
+ B=\sum_i u_i b_i,\qquad T_0=\frac{B}{1-C}.
+\]
+Pour $0\leq t\leq T_0$, on a
+$0\leq R(t)\leq B+Ct\leq T_0$.
+Le théorème classique de Tarski sur le treillis complet $[0,T_0]$
+donne $R(t)=t$ pour au moins un $t$. L'équivalence scalaire--vectorielle
+fournit le point fixe recherché. Cette preuve accepte même $b\geq0$.
+Enfin, la troisième propriété implique la deuxième en prenant
+$\epsilon$ suffisamment petit.
+\end{proof}
+
+Le théorème de Tarski employé ici est celui de
+A. Tarski, \emph{A lattice-theoretical fixpoint theorem and its applications},
+Pacific Journal of Mathematics 5 (1955), 285--309,
+\url{https://msp.org/pjm/1955/5-2/pjm-v5-n2-p11-p.pdf}.
+Le passage d'une application monotone à l'existence d'un point fixe
+est donc classique. L'originalité éventuelle de la caractérisation
+combinatoire des directions exige encore un audit distinct.
+Les lois de demande agrégée et les liens entre substituabilité,
+monotonie et équilibre sont aussi étudiés dans
+J. W. Hatfield, S. D. Kominers, A. Nichifor, M. Ostrovsky et A. Westkamp,
+\emph{Full substitutability}, Theoretical Economics 14 (2019), 1535--1590,
+\url{https://doi.org/10.3982/TE3240}, notamment sa section 7.
+Ces résultats portent sur des préférences et des choix de contrats.
+La comparaison précise avec notre critère sur les ordres de scores,
+leurs préfixes et la réinjection des amplitudes reste à approfondir.
+
+L'équivalence complète est formalisée dans
+\texttt{ZcvidDirectionalFixedPoint.lean}, sous les noms
+\texttt{prefix\_condition\_iff\_weak\_universal\_existence} et
+\texttt{prefix\_condition\_iff\_universal\_spectral\_existence}.
+La nécessité constructive est dans \texttt{ZcvidDirectionalExchange.lean}.
+\texttt{ZcvidDirectionalMonotone.lean} formalise la comparaison d'Abel
+avec un préfixe omis à poids égaux.
+\texttt{ZcvidPermutationMonotone.lean} contrôle les changements d'ordre
+par réparation d'inversions. \texttt{ZcvidScoreComparisons.lean} prouve
+le rôle de la stabilité du tri et le sens strict des pentes échangées.
+Les audits des théorèmes finaux ne contiennent que les trois axiomes
+fondamentaux standards de Lean déjà cités, sans preuve admise.
+
+Le test exact \texttt{check\_directional\_exchange.py} couvre les 14091
+couples constitués d'un système héréditaire sur un à quatre éléments
+et d'un vecteur dans $\{1,2,3\}^n$.
+Les 3685 échecs produisent chacun un contre-exemple positif dans la
+direction imposée, vérifié contre tous les supports.
+Les 10406 couples qui satisfont le critère passent 31218 tests de
+franchissement, y compris des égalités simultanées. Des points fixes
+exacts sont aussi calculés pour 31218 instances à une échelle rationnelle
+juste sous la borne spectrale $h^2\sum_i v_i^2=1$.
+
+Ce théorème caractérise l'existence universelle pour une direction de
+rang un, sur un domaine spectral précis. Il ne donne pas une
+caractérisation des matrices générales, ne prouve pas l'unicité et
+ne garantit pas la convergence de l'itération gloutonne ordinaire.
+
+\paragraph{Une rétroaction plus forte peut restaurer l'existence universelle.}
+La caractérisation précédente concerne toutes les échelles assez
+petites d'une direction. Elle ne peut pas être appliquée à une seule
+échelle fixée en supprimant ce quantificateur.
+Considérons $K_{2,2}$ avec parties $\{0,2\}$ et $\{1,3\}$,
+départage $0,2,1,3$, et
+\[
+ u(h)=h(3,2,3,2),\qquad M(h)=u(h)u(h)^\top.
+\]
+Sa norme spectrale vaut $26h^2$.
+\begin{theorem}
+Si $h>0$ et $26h^2<1$, alors
+\[
+ \bigl[\ \forall b>0,\ \exists x,\ x=H(M(h)x+b)\ \bigr]
+ \quad\Longleftrightarrow\quad h\geq\frac16.
+\]
+Ainsi l'existence universelle échoue pour $0<h<1/6$ et est restaurée
+pour $1/6\leq h<1/\sqrt{26}$, dans la même direction de rang un.
+\end{theorem}
+\begin{proof}
+Le glouton choisit exactement l'une des deux parties, celle dont le
+score maximal est le plus grand, avec départage favorable à $\{0,2\}$.
+Pour $b>0$, posons
+\[
+ P=\max(b_0,b_2),\quad Q=\max(b_1,b_3),\qquad
+ t_H=\frac{3h(b_0+b_2)}{1-18h^2},\quad
+ t_L=\frac{2h(b_1+b_3)}{1-8h^2}.
+\]
+Ce sont les deux seuls signaux candidats.
+La partie haute est choisie exactement lorsque $Q\leq P+ht$.
+
+Notons
+\[
+ L=\frac{1-15h^2}{1-18h^2},\qquad
+ U=\frac{1-8h^2}{1-12h^2}.
+\]
+Tous les dénominateurs sont positifs et
+\[
+ U-L=\frac{h^2(1-36h^2)}{(1-12h^2)(1-18h^2)}.
+\]
+Si aucun candidat ne convient, on a $Q>P+ht_H$ et $Q\leq P+ht_L$.
+Puisque $b_0+b_2>P$ et $b_1+b_3\leq2Q$, ces inégalités donnent
+$LP<Q\leq UP$.
+Pour $36h^2\geq1$, on a $U\leq L$, contradiction.
+L'existence pour toute entrée positive est donc établie, y compris
+à $h=1/6$.
+
+Pour $36h^2<1$, on a $0<L<U$. Posons
+\[
+ Q=\frac{L+U}{2},\qquad
+ e=\frac{1-36h^2}{12(1-12h^2)},\qquad b=(1,Q,e,Q).
+\]
+Alors $0<e<1$ et $b>0$.
+Au candidat haut,
+$1+ht_H=L+(U-L)/4<Q$, donc la partie basse est choisie.
+Au candidat bas, $Q<U$ donne $Q<1+ht_L$, donc la partie haute est
+choisie. Les deux candidats sont strictement rejetés.
+\end{proof}
+
+Le théorème complet et son raccordement au tri et au parcours sont
+vérifiés dans \texttt{ZcvidScaleRestoration.lean}, sous le nom
+\texttt{universal\_existence\_iff\_threshold}.
+Un exemple entièrement rationnel est $h=1/12$ avec
+\[
+ b=\left(1,\frac{949}{924},\frac{3}{44},\frac{949}{924}\right),
+\]
+sans point fixe. À $h=1/6$, toute entrée strictement positive possède
+un point fixe. Les deux matrices sont à coefficients positifs,
+positives semi-définies de rang un, et contractantes aussi pour la
+norme des sommes de lignes, respectivement $5/24$ et $5/6$.
+Le test rationnel \texttt{check\_scale\_restoration.py} vérifie 167
+échelles faibles avec leurs entrées explicites sans point fixe,
+et 868 instances dans le régime d'existence restaurée.
+
+Le motif a été repéré par le script exploratoire
+\texttt{explore\_single\_scale.py}, utilisant Z3 dans un environnement
+Python isolé. La preuve finale dans Lean ne dépend pas de ce solveur.
+Cette restauration explique pourquoi une caractérisation pour une
+matrice fixée peut nécessiter des conditions algébriques dépendant
+de l'amplitude, même lorsque la matrice reste contractante.
+
+\paragraph{Complexité de la reconnaissance d'une direction universelle.}
+L'existence pour une entrée donnée et l'existence universelle pour
+toutes les entrées positives sont deux problèmes distincts.
+Définissons le problème de décision suivant, avec encodage binaire.
+L'entrée est un graphe simple fini $G$ et un vecteur rationnel $v>0$.
+Le départage est fixé par l'étiquetage des sommets. On demande si
+\[
+ \exists\epsilon>0\quad\forall h\in(0,\epsilon)\quad\forall b>0
+ \quad\exists x\quad x=H_G(h^2vv^\top x+b).
+\]
+\begin{theorem}
+Ce problème de reconnaissance est coNP-complet.
+La difficulté coNP persiste pour les graphes obtenus en ajoutant
+un sommet universel et les directions à deux valeurs entières
+$v_c=K>1$, $v_i=1$ pour les autres sommets.
+\end{theorem}
+\begin{proof}
+L'appartenance à coNP découle du critère des préfixes.
+Un certificat d'échec contient un ordre de $n$ sommets, une paire
+consécutive et un préfixe qui ne sépare pas les deux sommets.
+On vérifie la pente strictement croissante, on exécute les deux
+parcours gloutons et on compare les deux sommes rationnelles sur
+ce préfixe. La longueur de l'ordre est $n$ et le préfixe peut être
+représenté par $n$ bits. La vérification utilise un nombre polynomial
+d'opérations sur le graphe et sur des rationnels de taille binaire
+polynomiale. Le théorème de caractérisation assure qu'un tel
+certificat existe exactement pour les réponses négatives.
+
+Pour la difficulté, prenons un graphe $H$ et un entier $K>1$.
+Ajoutons un sommet $c$ adjacent à tous les sommets de $H$, et donnons
+les poids $v_c=K$ et $v_i=1$ aux autres sommets. Alors
+\begin{equation}\label{eq:cone-reduction}
+ v\text{ satisfait le critère des préfixes sur le cône de }H
+ \quad\Longleftrightarrow\quad \alpha(H)\leq K.
+\end{equation}
+En effet, les seuls échanges de pentes strictement croissantes font
+remonter $c$ devant un ancien sommet. Si un ancien sommet a déjà
+été traité, le premier ancien sommet a été choisi et bloque $c$
+dans les deux ordres. Les sorties sont donc identiques.
+Sinon, l'échange remplace un ensemble indépendant glouton $S$ de $H$
+par $\{c\}$. Pour chaque préfixe autorisé, le critère demande
+$|S\cap F|\leq K$, ce qui est assuré par $\alpha(H)\leq K$.
+Si un ensemble indépendant $I$ a plus de $K$ éléments, on le place
+en tête de l'ordre des anciens sommets. Le glouton contient $I$.
+Insérer $c$ juste après le premier ancien sommet, puis échanger
+ces deux premiers éléments, viole le critère au préfixe total.
+Cela prouve \eqref{eq:cone-reduction}.
+
+Le complément du problème de l'ensemble indépendant se réduit ainsi
+à la reconnaissance étudiée, en ajoutant un sommet et ses $n$ arêtes.
+Pour une instance demandant un ensemble indépendant de taille au
+moins $k\geq3$, on prend $K=k-1$. Les cas $k<3$ se décident
+directement en temps polynomial et peuvent être envoyés sur des
+instances fixes. La construction du graphe et l'encodage des poids
+ont une taille polynomiale. La NP-complétude de l'ensemble indépendant
+se déduit de celle de CLIQUE par complémentation du graphe, et la
+coNP-complétude annoncée suit.
+\end{proof}
+
+La référence classique de complexité utilisée est
+R. M. Karp, \emph{Reducibility Among Combinatorial Problems},
+dans \emph{Complexity of Computer Computations} (1972), 85--103,
+\url{https://doi.org/10.1007/978-1-4684-2001-2_9}.
+Le résultat porte sur la reconnaissance universelle d'une direction.
+Pour chaque instance particulière de rang un avec $u,b\geq0$ et
+$\sum_i u_i^2<1$, la recherche des points fixes demeure polynomiale
+par l'énumération des croisements démontrée plus haut.
+
+La réduction mathématique générale \eqref{eq:cone-reduction} est
+vérifiée dans \texttt{ZcvidConeRecognition.lean}.
+Le module \texttt{ZcvidGraphRecognition.lean} construit le graphe
+simple de Mathlib avec un sommet universel, prouve l'équivalence
+de ses ensembles indépendants avec l'oracle utilisé dans la réduction,
+et assemble l'équivalence avec les équations réelles de points fixes.
+Le théorème final est
+\texttt{cone\_graph\_weak\_universal\_iff\_independent\_bound}.
+Le théorème \texttt{prefix\_failure\_certificate} vérifie aussi la
+forme du certificat et ses bornes de taille combinatoire.
+Ces preuves ne déclarent aucun axiome supplémentaire.
+
+L'analyse du temps sur encodage binaire et l'invocation de la
+NP-complétude classique de CLIQUE sont rédigées dans ce document.
+Elles ne sont pas formalisées dans un modèle de machines de Turing
+dans nos fichiers Lean. Le statut de vérification de la réduction
+mathématique ne doit donc pas être confondu avec celui d'une
+formalisation intégrale de la théorie de la complexité.
+Le test rationnel \texttt{check\_cone\_recognition.py} vérifie la
+réduction sur 285 couples graphe--seuil ; les 25 cas négatifs
+produisent aussi un contre-exemple positif explicite sans point fixe.
+
+\paragraph{Caractérisation de l'unicité universelle sur les graphes.}
+Soit $G=(E,A)$ un graphe simple fini, avec un départage total fixé.
+Le glouton construit un ensemble indépendant maximal en parcourant tous
+les sommets, même lorsque certains scores sont négatifs. Cette convention
+est essentielle à l'énoncé sur les entrées signées.
+Fixons $v_i>0$ et posons $M(h)=h^2vv^\top$.
+\begin{theorem}
+Les trois propriétés suivantes sont équivalentes.
+\begin{enumerate}
+\item Pour chaque arête $\{i,j\}$, on a $v_i=v_j$.
+\item Il existe $\epsilon>0$ tel que, pour tout $0<h<\epsilon$ et
+tout $b>0$, l'équation $x=H_G(M(h)x+b)$ admet exactement un point fixe réel.
+\item Pour tout $h>0$ satisfaisant $h^2\sum_i v_i^2<1$ et toute
+entrée $b\in\mathbb R^E$, la même équation admet exactement un point fixe réel.
+\end{enumerate}
+Si la première propriété échoue, pour tous $\epsilon,\rho>0$, il existe
+$0<h<\epsilon$ et $b>0$ tels que
+$\|M(h)\|_\infty<\min(\rho,1/2)$ et l'équation possède au moins
+deux points fixes distincts.
+\end{theorem}
+\begin{proof}
+Supposons les poids égaux sur chaque arête, et posons $u=hv$.
+Sur la droite de scores $y(t)=b+ut$, deux sommets de pentes égales ne
+renversent jamais leur ordre relatif, grâce au départage fixe.
+Toute inversion entre deux instants concerne donc des sommets non
+adjacents. Or deux étapes gloutonnes consécutives sur des sommets non
+adjacents commutent, quel que soit l'ensemble déjà choisi.
+Une suite d'échanges consécutifs transformant les deux ordres triés
+montre alors que le support choisi $S$ est indépendant de $t\in\mathbb R$.
+L'équation scalaire se réduit à
+\[
+ t=\sum_{i\in S}u_i b_i+\Bigl(\sum_{i\in S}u_i^2\Bigr)t.
+\]
+Son unique solution est
+\[
+ t_* = \frac{\sum_{i\in S}u_i b_i}{1-\sum_{i\in S}u_i^2},
+ \qquad x_i=\mathbf1_{i\in S}(b_i+u_i t_*).
+\]
+Le dénominateur est strictement positif. Cela prouve la troisième
+propriété, y compris pour les entrées signées.
+La troisième implique la deuxième en choisissant un petit intervalle
+d'échelles satisfaisant la borne spectrale.
+
+Pour la réciproque, prenons une arête $\{p,q\}$ telle que $v_p<v_q$.
+Plaçons $p,q$ en tête d'un ordre, suivi des autres sommets.
+Le support glouton $S$ contient $p$ et exclut $q$ ; après échange,
+le support $T$ contient $q$ et exclut $p$.
+Sur le préfixe $F=\{p,q\}$, les sommes pondérées valent respectivement
+$v_p$ et $v_q$. Partons de scores strictement décroissants hors du
+couple lié $w_p=w_q$. Ajouter une même constante suffisamment grande
+à $w_p,w_q$ conserve cet ordre et rend
+\[
+ \sum_{i\in S}v_iw_i < \sum_{i\in T}v_iw_i.
+\]
+Tous les scores peuvent être choisis au moins égaux à $1$.
+Pour $u=hv$, posons
+\[
+ c=\frac12\left(\sum_{i\in S}u_iw_i+
+                     \sum_{i\in T}u_iw_i\right),
+ \qquad b_i=w_i-u_i c.
+\]
+Pour $h$ assez petit, $b>0$, et tous les signaux candidats restent
+dans un voisinage où seuls $p,q$ peuvent permuter dans l'ordre trié.
+Au signal $c$, la réponse de la branche $S$ est strictement inférieure
+à $c$, tandis que celle de $T$ est strictement supérieure à $c$.
+Puisque les deux pentes de branche sont inférieures à $1$, leurs
+points fixes scalaires sont respectivement avant et après $c$.
+Chacun sélectionne donc son propre support et fournit un point fixe
+vectoriel. Les signaux différents assurent que ces vecteurs sont distincts.
+Le choix de $h$ permet simultanément toute borne prescrite
+$h<\epsilon$ et $\|M(h)\|_\infty<\min(\rho,1/2)$.
+Le départage au mur ne change pas ces deux solutions strictement situées
+de part et d'autre. La deuxième propriété est ainsi impossible.
+\end{proof}
+
+\begin{corollary}
+L'unicité universelle près du couplage nul équivaut à la constance de
+$v$ sur chaque composante connexe de $G$. Pour une direction rationnelle
+donnée, elle se reconnaît par une comparaison exacte par arête, donc
+en temps polynomial sur encodage binaire.
+\end{corollary}
+La constance par composante découle de l'égalité le long des chemins.
+L'algorithme vérifie directement les arêtes ; il n'a pas besoin de
+construire les équations ni d'énumérer les supports.
+Cette simplicité contraste avec la coNP-complétude de la reconnaissance
+de l'existence universelle démontrée précédemment, avec les mêmes
+quantificateurs sur les petites échelles et les entrées positives.
+
+Les preuves réelles des trois propriétés et de la multiplicité à norme
+arbitrairement petite sont compilées dans
+\texttt{ZcvidGraphUniqueness.lean},
+\texttt{ZcvidRankOneMultiplicity.lean} et
+\texttt{ZcvidGraphBistability.lean}.
+Les théorèmes finaux sont
+\texttt{edge\_equal\_iff\_weak\_universal\_uniqueness} et
+\texttt{edge\_equal\_iff\_signed\_spectral\_uniqueness}.
+L'audit des axiomes ne contient que les axiomes usuels de Mathlib,
+sans \texttt{sorryAx} ni axiome de recherche ajouté.
+Le test rationnel \texttt{check\_universal\_uniqueness.py} examine
+les 5421 couples graphe--direction sur au plus quatre sommets,
+pour les poids dans $\{1,2,3\}$ : 609 satisfont le critère,
+1827 instances à entrées signées ont un unique point fixe, et les
+4812 autres couples donnent une entrée positive avec au moins deux
+points fixes. Ces tests finis accompagnent la preuve générale Lean.
+Un témoin minimal est le graphe réduit à une arête, avec
+\[
+ u=(1/10,1/5),\qquad b=(197/200,97/100).
+\]
+Les vecteurs $(197/198,0)$ et $(0,97/96)$ sont deux points fixes
+distincts, bien que $uu^\top$ soit positive semi-définie et
+$\|uu^\top\|_\infty=3/50$.
+
+Ce résultat ne caractérise pas encore l'unicité universelle pour une
+matrice générale à une seule échelle fixée. Il ne prouve pas non plus une originalité
+bibliographique : la comparaison avec les opérateurs de choix,
+les projections parcimonieuses et les équations à complémentarité
+reste nécessaire avant toute revendication de nouveauté.
+En particulier, C. Cartis et A. Thompson,
+\emph{A new and improved quantitative recovery analysis for iterative
+hard thresholding algorithms in compressed sensing} (2013),
+\url{https://arxiv.org/abs/1309.5406}, étudient déjà les points fixes
+et leur unicité pour IHT. Leur opérateur conserve les $k$ plus grands
+coefficients en valeur absolue ; l'opérateur utilisé ici effectue un
+parcours glouton des ensembles indépendants par score signé décroissant.
+Cette différence de définition impose une comparaison des hypothèses
+et des conclusions, et ne constitue pas à elle seule une preuve de nouveauté.
+Une autre comparaison nécessaire concerne les réseaux à seuil linéaire.
+C. Curto et K. Morrison, \emph{Pattern completion in symmetric
+threshold-linear networks} (2016),
+\url{https://arxiv.org/abs/1512.00897}, caractérisent des supports de
+points fixes stables et relient un modèle inhibiteur aux cliques maximales.
+Plus récemment, J. Londoño Álvarez,
+\emph{Fixed point compositionality via low-rank gluing rules in
+inhibition-dominated threshold-linear networks}, version du 28 septembre 2026,
+\url{https://arxiv.org/abs/2606.07336}, établit des règles de composition
+des points fixes pour des couplages entre modules de faible rang,
+avec une caractérisation pour les recollements de rang un.
+Ces modèles utilisent le seuil coordonnée par coordonnée
+$[z]_+=\max(0,z)$, et non notre sélection gloutonne.
+Ni la multiplicité, ni les graphes, ni le faible rang ne constituent
+donc, isolément, une nouveauté à revendiquer.
+
+\paragraph{La multiplicité peut disparaître sans restaurer l'existence.}
+L'arête à poids inégaux garantit deux points fixes à des échelles
+arbitrairement petites. Elle ne garantit pas deux points fixes à
+chaque échelle spectrale admissible.
+Sur le chemin $0--1--2$, avec départage $0,1,2$, prenons
+$u=h(3,3,2)$.
+\begin{theorem}
+Si $h>0$, $22h^2<1$ et $27h^2\geq1$, alors toute entrée $b>0$
+possède au plus un point fixe réel. Pourtant, pour $h=1/5$, l'entrée
+\[
+ b=(1/2,1,203/160)
+\]
+ne possède aucun point fixe. À cette échelle,
+$\|uu^\top\|_2=22/25$ et $\|uu^\top\|_\infty=24/25$.
+\end{theorem}
+\begin{proof}
+Écrivons $b=(l,m,r)$ et $z=h^2$. Il existe seulement deux supports
+gloutons possibles : les feuilles $\{0,2\}$ et le centre $\{1\}$.
+Les signaux candidats sont
+\[
+ t_L=\frac{3hl+2hr}{1-13z},\qquad t_C=\frac{3hm}{1-9z}.
+\]
+Si les deux sont valides, le centre doit précéder la feuille $0$,
+dont la pente est identique, ce qui impose $l<m$.
+La validité des feuilles et du centre impose alors respectivement
+\[
+ (1-13z)m+3zl < (1-15z)r,
+ \qquad (1-9z)r\leq(1-6z)m.
+\]
+Les dénominateurs sont positifs sous $22z<1$.
+En éliminant $r$, on obtient
+\[
+ 0<z(1-27z)m-3z(1-9z)l,
+\]
+impossible lorsque $27z\geq1$ et $l,m>0$.
+Chaque support possède au plus un candidat, donc il y a au plus une
+solution vectorielle. Pour l'entrée explicite à $h=1/5$, la substitution
+dans les deux conditions de sélection rejette chacun des candidats.
+\end{proof}
+Les assertions universelles et le contre-exemple pour le véritable tri
+glouton sont vérifiés dans \texttt{ZcvidPathMultiplicityPhase.lean},
+par \texttt{strong\_sorted\_at\_most\_one} et
+\texttt{concrete\_sorted\_no\_fixed}.
+Le test exact \texttt{check\_path\_multiplicity.py} vérifie 213
+échelles rationnelles avec entrées sans solution, 192 entrées faibles
+avec deux solutions et 525 entrées fortes avec au plus une solution.
+Les 192 cas de coexistence sont des vérifications finies ; ce module
+Lean ne prétend pas encore caractériser exactement la coexistence
+à toutes les échelles faibles.
+
+\paragraph{Extension à toutes les directions positives semi-définies.}
+La restriction au rang un peut être supprimée pour la caractérisation
+de l'unicité universelle aux petites échelles.
+Fixons un graphe simple fini $G$, un départage total, et une matrice
+réelle symétrique positive semi-définie $K$.
+Les coefficients de $K$ peuvent être négatifs.
+\begin{theorem}
+Les trois propriétés suivantes sont équivalentes.
+\begin{enumerate}
+\item Pour chaque arête $\{p,q\}$, les lignes $K_{p\bullet}$ et
+$K_{q\bullet}$ sont identiques.
+\item Il existe $\epsilon>0$ tel que pour tout $0<e<\epsilon$ et
+tout $b>0$, l'équation $x=H_G(eKx+b)$ admet exactement un point fixe réel.
+\item Pour tout $e>0$ tel que $\|eK\|_\infty<1$ et tout
+$b\in\mathbb R^E$, cette équation admet exactement un point fixe réel.
+\end{enumerate}
+Si la première propriété échoue, il existe $\delta>0$ tel que pour
+chaque $0<e<\delta$, une entrée $b(e)>0$ donne au moins deux points
+fixes réels distincts. La même direction $K$ est conservée pour toutes
+ces échelles.
+\end{theorem}
+\begin{proof}
+Pour la suffisance, supposons les lignes égales sur chaque arête.
+Alors la différence des scores sur une arête vaut
+$(eKx+b)_p-(eKx+b)_q=b_p-b_q$, indépendamment de $x$.
+Comme les échanges consécutifs de sommets non adjacents commutent,
+le support glouton est constant sur toute l'image affine : il vaut
+$S=\mathcal G_G(b)$.
+Posons $D_S=\operatorname{diag}(\mathbf1_S)$.
+Les scores du point fixe doivent satisfaire
+\[
+ y=eKD_Sy+b,\qquad x=D_Sy.
+\]
+Lorsque $\|eK\|_\infty<1$, la matrice $I-eKD_S$ est inversible,
+par stricte dominance diagonale. La solution unique est donc
+\[
+ y=(I-eKD_S)^{-1}b,\qquad x=D_S(I-eKD_S)^{-1}b.
+\]
+L'égalité du support sur toute l'image affine assure que cette solution
+est effectivement sélectionnée par le glouton. Cela prouve la troisième
+propriété. Celle-ci implique la deuxième en réduisant l'intervalle
+des échelles pour obtenir la borne des sommes absolues de lignes.
+Cette partie de la preuve ne requiert ni symétrie ni positivité de $K$.
+
+Pour la nécessité, prenons une arête $\{p,q\}$ à lignes différentes.
+La positivité semi-définie donne
+\[
+ \Delta=K_{pp}+K_{qq}-2K_{pq}>0.
+\]
+En effet, si la forme quadratique en $e_p-e_q$ s'annulait, ce vecteur
+appartiendrait au noyau de $K$. La symétrie donnerait alors l'égalité
+des deux lignes.
+Plaçons $p,q$ en tête d'un ordre et notons $S,T$ les supports gloutons
+avant et après leur échange. On a $p\in S$, $q\notin S$,
+$q\in T$ et $p\notin T$.
+Choisissons des scores $w\geq1$, liés seulement en $p,q$ et séparés
+d'au moins une unité aux autres comparaisons de cet ordre.
+Définissons le contraste de rétroaction
+\[
+ f_U(w)=(KD_Uw)_p-(KD_Uw)_q.
+\]
+Augmenter les deux scores $w_p,w_q$ d'une même quantité $B$ augmente
+$f_S(w)-f_T(w)$ de $B\Delta$.
+On peut donc imposer $f_S(w)>f_T(w)$ sans changer la chambre de tri.
+
+Posons $c=(f_S(w)+f_T(w))/2$, $d=ce_p$, et $b(e)=w-ed$.
+Pour $U=S,T$, les scores candidats sont
+\[
+ y_U(e)=(I-eKD_U)^{-1}b(e).
+\]
+Les deux inverses existent près de $e=0$, et $y_U(e)\to w$.
+Pour $e>0$ suffisamment petit, les comparaisons autres que celle de
+$p,q$ sont donc conservées, et $b(e)>0$.
+L'équation exacte des scores donne
+\[
+ (y_U(e))_p-(y_U(e))_q
+ =e\bigl(f_U(y_U(e))-c\bigr).
+\]
+Par continuité, cette différence est positive pour $U=S$ et négative
+pour $U=T$, puisque les limites correspondantes sont strictement
+de part et d'autre de $c$.
+Chaque candidat sélectionne donc son support et fournit un point fixe.
+Ces deux vecteurs sont distincts : sinon leurs scores affines seraient
+identiques, en contradiction avec les deux orientations strictes.
+Cela vaut pour chaque échelle dans un même intervalle $(0,\delta)$,
+et contredit la deuxième propriété.
+\end{proof}
+
+La caractérisation complète est vérifiée dans
+\texttt{ZcvidGraphMatrixUniqueness.lean}, sous les noms
+\texttt{edge\_row\_equal\_iff\_psd\_weak\_universal\_uniqueness}
+et \texttt{edge\_row\_equal\_iff\_psd\_signed\_contractive\_uniqueness}.
+La construction de multiplicité pour chaque petite échelle est
+\texttt{unequal\_edge\_two\_fixed\_small\_scales}, dans
+\texttt{ZcvidGraphPsdMultiplicity.lean}.
+Les modules \texttt{ZcvidMatrixBranch.lean} et
+\texttt{ZcvidMatrixWallMultiplicity.lean} vérifient le calcul des
+branches, la continuité des inverses et le mécanisme général de
+coexistence à un mur. Ce dernier mécanisme ne suppose même pas la
+symétrie de la matrice.
+
+Le test rationnel \texttt{check\_psd\_uniqueness.py} construit des
+matrices de Gram de rangs variés, avec coefficients éventuellement
+négatifs. Parmi 400 instances, 255 présentant une arête à lignes
+différentes donnent deux solutions exactes pour une entrée positive,
+et 145 satisfaisant le critère ont une solution unique pour l'entrée
+signée testée. Chaque cas est contrôlé par énumération indépendante
+de tous les supports faisables et résolution rationnelle des systèmes.
+La preuve générale provient des fichiers Lean, et non de cet échantillon.
+
+Pour une matrice rationnelle promise positive semi-définie, le critère
+se vérifie par comparaison des $n$ coefficients de deux lignes pour
+chaque arête : il utilise $O(n|A|)$ comparaisons rationnelles.
+La nouveauté bibliographique de cette caractérisation reste à établir.
+Elle ne doit pas être présentée comme une caractérisation de
+l'unicité universelle à une seule échelle sur un graphe arbitraire.
+
+\paragraph{Classification à une échelle fixée sur le chemin à trois sommets.}
+Reprenons le graphe $0--1--2$ et le départage $0,1,2$.
+La matrice $M$, déjà à son échelle définitive, est symétrique réelle :
+\[
+ M=\begin{pmatrix}a&c&d\\c&g&e\\d&e&f\end{pmatrix},
+ \qquad \|M\|_\infty<1.
+\]
+Aucune hypothèse de positivité semi-définie n'est imposée dans le
+premier énoncé. Posons
+\[
+ D=(1-a)(1-f)-d^2,\quad U=\frac{1-g}{1-c},\quad V=\frac{1-g}{1-e},
+\]
+et
+\begin{align*}
+ A_0&=\frac{(1-c)(1-f)-ed}{D},&
+ B_0&=\frac{(1-c)d-e(1-a)}{D},\\
+ A_2&=\frac{-c(1-f)+(1-e)d}{D},&
+ B_2&=\frac{-cd+(1-e)(1-a)}{D}.
+\end{align*}
+La borne des sommes absolues de lignes assure $D>0$,
+$1-c>0$, $1-e>0$, et $1-g>0$.
+\begin{theorem}
+Les propriétés suivantes sont équivalentes.
+\begin{enumerate}
+\item Toute entrée strictement positive $b$ possède exactement un
+point fixe réel de $x=H_G(Mx+b)$.
+\item Les quatre identités rationnelles suivantes sont satisfaites :
+\[
+ A_0=U,\qquad B_0=0,\qquad A_2=0,\qquad B_2=V.
+\]
+\item Toute entrée réelle $b$, éventuellement signée, possède
+exactement un point fixe réel.
+\end{enumerate}
+\end{theorem}
+\begin{proof}
+Pour $b=(l,m,r)$, les deux seuls supports possibles sont
+$L=\{0,2\}$ et $C=\{1\}$.
+Leurs candidats sont
+\[
+ x_L=\left(\frac{(1-f)l+dr}{D},0,
+              \frac{dl+(1-a)r}{D}\right),\qquad
+ x_C=\left(0,\frac{m}{1-g},0\right).
+\]
+La validité du candidat des feuilles s'écrit
+\[
+ m\leq A_0l+B_0r\quad\text{ou}\quad m<A_2l+B_2r.
+\]
+La validité du candidat central s'écrit
+\[
+ Ul<m\quad\text{et}\quad Vr\leq m.
+\]
+Les inégalités strictes enregistrent exactement le départage fixé.
+
+Si l'unicité existe pour tout $l,m,r>0$, alors pour chaque $l,r>0$,
+\[
+ \max(A_0l+B_0r,A_2l+B_2r)=\max(Ul,Vr).
+\]
+En effet, un écart entre les deux seuils permet de choisir un $m>0$
+strictement entre eux. Selon le sens de l'écart, aucun candidat n'est
+valide, ou les deux le sont. Dans le second cas, ils sont distincts,
+car le candidat central a une coordonnée centrale strictement positive.
+
+La contraction donne $A_0>A_2$ et $B_2>B_0$.
+Près de l'axe $l=1,r=0$, l'égalité des maxima est donc
+$A_0+B_0r=U$ pour tout $r>0$ assez petit.
+Deux valeurs distinctes de $r$ imposent $A_0=U$ et $B_0=0$.
+Le même raisonnement près de l'autre axe donne $A_2=0$ et $B_2=V$.
+
+Réciproquement, sous ces identités, les conditions des deux branches
+sont exactement complémentaires pour tous les réels $l,m,r$.
+Chaque branche possède un seul candidat, donc il existe exactement
+une solution, y compris pour les entrées signées.
+\end{proof}
+
+\begin{corollary}
+Si $M$ est de plus positive semi-définie, l'unicité pour toute entrée
+positive à cette échelle fixée équivaut à
+\[
+ M=\kappa\mathbf1\mathbf1^\top,\qquad 0\leq\kappa<1/3.
+\]
+\end{corollary}
+\begin{proof}
+Les identités des coefficients impliquent
+\[
+ (1-c)^2=(1-a)(1-g),\qquad
+ (1-e)^2=(1-g)(1-f).
+\]
+Pour une matrice positive semi-définie contractante, une identité
+\[
+ (1-M_{pq})^2=(1-M_{pp})(1-M_{qq})
+\]
+force l'égalité des lignes $p$ et $q$.
+Pour le voir, si ces lignes diffèrent, posons
+$\Delta=M_{pp}+M_{qq}-2M_{pq}>0$.
+L'identité algébrique
+\begin{align*}
+4\bigl((1-M_{pq})^2-(1-M_{pp})(1-M_{qq})\bigr)
+&=\Delta(4-M_{pp}-M_{qq}-2M_{pq})\\
+&\quad +(M_{pp}-M_{qq})^2
+\end{align*}
+rend son membre de gauche strictement positif, puisque chaque
+coefficient de $M$ est inférieur à $1$.
+Contradiction. Les deux arêtes du chemin imposent donc trois lignes
+égales. La symétrie rend tous les coefficients égaux à un même
+$\kappa$, la positivité donne $\kappa\geq0$ et la contraction donne
+$3\kappa<1$.
+La réciproque découle du support constant établi précédemment.
+\end{proof}
+
+La positivité semi-définie est essentielle à ce corollaire.
+Même des coefficients strictement positifs ne la remplacent pas.
+La matrice symétrique
+\[
+ M=\frac1{90}\begin{pmatrix}26&18&16\\18&9&18\\16&18&26\end{pmatrix}
+\]
+a tous ses coefficients positifs, une norme des sommes absolues de lignes
+$2/3$ et des lignes différentes. Elle n'est pas positive semi-définie :
+pour $z=(1,-2,0)$, on a $z^\top Mz=-1/9$.
+Pourtant elle satisfait les quatre identités avec $U=V=9/8$ et possède
+exactement une solution pour toute entrée réelle.
+Ce contre-exemple est vérifié jusqu'au véritable tri glouton.
+
+Les preuves sont dans \texttt{ZcvidPathMatrixBranches.lean},
+\texttt{ZcvidPathMatrixThresholds.lean} et
+\texttt{ZcvidPathMatrixUniqueness.lean}.
+Les théorèmes finaux sont
+\texttt{path\_algebraic\_unique\_iff},
+\texttt{path\_sorted\_unique\_iff\_constant} et
+\texttt{positive\_indefinite\_counterexample}.
+Le test exact \texttt{check\_path\_matrix\_uniqueness.py} vérifie
+30 matrices positives semi-définies uniformes et 270 non uniformes,
+200 autres matrices symétriques avec témoins d'échec,
+et 279 matrices d'une famille satisfaisant les identités.
+Les échecs donnent 80 entrées positives sans solution et 390 avec
+deux solutions ; 1545 entrées signées des cas favorables ont une
+solution unique. Ces calculs rationnels accompagnent la preuve
+générale, sans remplacer ses quantificateurs universels.
+
+La classification obtenue ici concerne ce chemin et son départage.
+Elle ne résout pas encore le problème à une échelle fixée pour un
+graphe arbitraire, et son originalité bibliographique reste à établir.
+
+\paragraph{Remplacement de la borne de lignes par la condition spectrale.}
+Dans les énoncés positifs semi-définis suivants, la condition pertinente
+est $0\preceq M\prec I$ : $M$ est positive semi-définie et $I-M$ est
+définie positive. La borne $\|M\|_\infty<1$ n'est plus requise.
+
+\begin{lemma}
+Si $I-M$ est définie positive, alors $I-MD_S$ est inversible pour tout
+support $S$.
+\end{lemma}
+\begin{proof}
+Si $y=MD_Sy$, posons $x=D_Sy$. Sur $S$, on a $x_i=(Mx)_i$ ; hors
+de $S$, on a $x_i=0$. Par conséquent $x^\top(I-M)x=0$.
+La stricte positivité donne $x=0$, puis $y=0$.
+La matrice carrée $I-MD_S$ est donc injective et inversible.
+\end{proof}
+
+Ce lemme suffit à étendre l'unicité obtenue par support constant.
+Sur tout graphe fini, l'égalité des lignes de $M$ sur chaque arête
+garantit une solution unique pour toute entrée réelle dès que
+$I-M$ est définie positive.
+En particulier, pour toute direction $K\succeq0$, les deux propriétés
+suivantes sont équivalentes : égalité des lignes sur les arêtes ;
+unicité pour toute entrée réelle et chaque échelle $e>0$ satisfaisant
+$I-eK\succ0$.
+La nécessité utilise le contre-exemple déjà établi à toutes les petites
+échelles. Celles-ci satisfont la condition spectrale sur un même
+intervalle positif, comme le vérifie également Lean.
+
+\begin{theorem}
+Sur le chemin $0--1--2$, avec départage $0,1,2$, supposons
+$0\preceq M\prec I$.
+Alors l'équation $x=H_G(Mx+b)$ possède exactement une solution pour
+toute entrée positive $b$ si et seulement si
+\[
+ M=\kappa\mathbf1\mathbf1^\top,\qquad 0\leq\kappa<1/3.
+\]
+Dans ce cas, l'unicité vaut aussi pour toute entrée réelle signée.
+\end{theorem}
+\begin{proof}
+Les systèmes des deux supports et leurs seuils restent ceux calculés
+précédemment. La positivité de $I-M$ donne $D>0$ et des coefficients
+diagonaux de $M$ inférieurs à $1$. La positivité semi-définie de $M$
+assure aussi $c<1$ et $e<1$.
+
+Une difficulté supplémentaire apparaît : les deux marges
+$1-f-d$ et $1-a-d$ ne sont plus nécessairement positives ensemble.
+Mais au moins l'une l'est. Sinon $d\geq1-a>0$ et $d\geq1-f>0$
+impliqueraient $d^2\geq(1-a)(1-f)$, en contradiction avec $D>0$.
+Il existe donc au moins un axe près duquel le bon terme du maximum
+des seuils est strictement dominant.
+
+Supposons que ce soit le premier axe. Comme auparavant, deux petits
+$r>0$ imposent $A_0=U$ et $B_0=0$.
+L'égalité globale des enveloppes devient, lorsque $r=1$,
+\[
+ \max(Ul,A_2l+B_2)=\max(Ul,V).
+\]
+Pour $l>0$ assez petit, $Ul<V$ : le deuxième terme doit alors être
+exactement $V$. Deux valeurs de $l$ donnent $A_2=0$ et $B_2=V$.
+Le cas de l'autre axe est symétrique.
+Les quatre identités et les deux égalités critiques s'ensuivent.
+
+L'argument de rigidité positive semi-définie fonctionne encore :
+les coefficients diagonaux et croisés sont inférieurs à $1$, ce qui
+force les trois lignes à être égales. La symétrie impose une matrice
+constante. La positivité de $M$ donne $\kappa\geq0$ ; évaluer la forme
+de $I-M$ en $\mathbf1$ donne $3-9\kappa>0$.
+La réciproque utilise le lemme d'inversibilité et le support constant.
+\end{proof}
+
+Cette extension couvre des matrices effectivement exclues par la borne
+des lignes. Par exemple, pour
+\[
+ u=(19/20,1/10,1/4),\qquad M=uu^\top,
+\]
+on a $\sum_i u_i^2=39/40<1$ et $I-M\succ0$, tandis que la première
+somme de ligne vaut $247/200>1$.
+Pour $b=(1,2,1)$, les deux vecteurs
+\[
+ (235/7,0,67/7),\qquad (0,200/99,0)
+\]
+sont des points fixes distincts du véritable opérateur glouton.
+Les propriétés de la matrice et ces deux équations sont vérifiées
+directement dans Lean.
+
+Les modules correspondants sont \texttt{ZcvidSpectralUniqueness.lean}
+et \texttt{ZcvidPathSpectralUniqueness.lean}.
+Les théorèmes exportés sont
+\texttt{edge\_row\_equal\_iff\_psd\_spectral\_uniqueness},
+\texttt{path\_spectral\_sorted\_unique\_iff\_constant} et
+\texttt{beyond\_row\_two\_fixed}.
+Le test rationnel \texttt{check\_spectral\_uniqueness.py} vérifie
+300 matrices de Gram mises à une échelle spectrale admissible :
+32 uniformes et 268 non uniformes. Parmi elles, 248 dépassent la borne
+des lignes et 29 nécessitent l'argument avec une seule marge positive.
+Les 268 échecs donnent 13 entrées sans solution et 255 avec deux
+solutions. Un exemple de rang deux, sur un graphe avec une arête et
+un sommet isolé, a également 100 entrées signées testées avec solution
+unique, malgré une somme de ligne $11/10$.
+Les certificats spectraux de ces tests sont calculés par déterminants
+principaux rationnels, sans arrondi numérique.
+
+\paragraph{Paires universelles, graphes complets et étoiles à échelle spectrale fixée.}
+La caractérisation précédente sur $P_3$ (avec départage fixé $0,1,2$)
+s'étend à deux familles infinies à une seule échelle fixée $0\preceq M\prec I$,
+pour un ordre de départage total quelconque : les graphes contenant deux
+sommets universels (en particulier tout graphe complet $K_n$) et toutes
+les étoiles $K_{1,m}$.
+
+\begin{theorem}[Paire universelle et graphes complets]
+Soit $G=(E,A)$ un graphe simple fini muni d'un départage total fixé,
+et $0\preceq M\prec I$ une matrice réelle positive semi-définie telle que
+$I-M$ soit définie positive. Si deux sommets universels $p,q$ ont des
+lignes distinctes $M_{p\bullet}\neq M_{q\bullet}$, alors il existe une
+entrée $b>0$ et deux points fixes réels distincts de $x=H_G(Mx+b)$,
+portés par $\{p\}$ et $\{q\}$.
+
+En particulier, sur le graphe complet $K_n$ ($n\geq1$), l'équation
+$x=H_{K_n}(Mx+b)$ admet exactement une solution pour toute entrée $b>0$
+si et seulement si toutes les lignes de $M$ sont égales, c'est-à-dire
+\[
+ M=\kappa\mathbf1\mathbf1^\top,\qquad 0\leq\kappa<1/n,
+\]
+auquel cas l'unicité vaut également pour toute entrée réelle signée.
+\end{theorem}
+\begin{proof}
+Si $M_{p\bullet}\neq M_{q\bullet}$, la positivité semi-définie et la
+condition $I-M\succ0$ assurent l'inégalité stricte
+$(1-M_{pp})(1-M_{qq})<(1-M_{pq})^2$. Tout choix de $t\in(B/C,C/A)$, où
+$A=1-M_{pp}$, $B=1-M_{qq}$ et $C=1-M_{pq}$, puis de $b_p=1$, $b_q=t$ et
+$b_i=\tfrac12\min\bigl((1-M_{ip})/A,(1-M_{iq})t/B\bigr)>0$ pour
+$i\notin\{p,q\}$, rend simultanément valides $x=(1/A)e_p$ et $y=(t/B)e_q$.
+Sur $K_n$, toute arête relie deux sommets universels ; l'égalité des lignes
+sur toutes les arêtes et l'évaluation $(I-M)\mathbf1\cdot\mathbf1=n-n^2\kappa>0$
+donnent la caractérisation complète. La suffisance pour toute entrée signée
+découle du support figé et du lemme d'inversibilité spectrale.
+\end{proof}
+
+\begin{theorem}[Étoiles $K_{1,m}$ sous départage arbitraire]
+Soient $G$ une étoile de centre $c$ sur un ensemble fini $E$, un ordre de
+départage total quelconque sur $E$, et $0\preceq M\prec I$. Les trois
+propriétés suivantes sont équivalentes :
+\begin{enumerate}
+\item Pour toute feuille $j\neq c$, on a $M_{c\bullet}=M_{j\bullet}$
+(soit $M=\kappa\mathbf1\mathbf1^\top$ avec $0\leq\kappa<1/|E|$ dès que
+$|E|\geq2$).
+\item Pour toute entrée $b>0$, l'équation $x=H_G(Mx+b)$ admet exactement
+un point fixe réel.
+\item Pour toute entrée réelle signée $b\in\mathbb R^E$, cette équation
+admet exactement un point fixe réel.
+\end{enumerate}
+\end{theorem}
+\begin{proof}
+Quel que soit le départage total et tout vecteur de scores, le parcours
+glouton sur l'étoile de centre $c$ ne peut produire que deux ensembles
+indépendants maximaux : $\{c\}$ (si $c$ précède toutes les feuilles) ou
+$L=E\setminus\{c\}$ (sinon). En paramétrant $b$ par sa coordonnée centrale
+$m>0$ et le vecteur positif des feuilles $b_L\in\mathbb R_{>0}^L$, l'unicité
+universelle impose l'égalité des enveloppes linéaires convexes
+\[
+ \max_{j\in L}\langle w^{(j)},b_L\rangle = \max_{k\in L}U_k\, b_{L,k}
+ \qquad \text{pour tout } b_L>0,
+\]
+où $U_k=(1-M_{cc})/(1-M_{kc})>0$ et
+$w^{(j)}=(I-M_{LL})^{-1}(e_j-M_{Lc})$. Sur chaque cône ouvert où
+$U_k b_{L,k}$ domine strictement les autres coordonnées, un point évitant
+le nombre fini d'hyperplans $\{b_L:\langle w^{(j)}-U_k e_k,b_L\rangle=0\}$
+lorsque $w^{(j)}\neq U_k e_k$ impose à chaque $k\in L$ l'existence d'un
+$j(k)\in L$ tel que $w^{(j(k))}=U_k e_k$. En multipliant à gauche par
+$I-M_{LL}$ puis en inspectant le bloc $2\times2$ de $I-M$ sur
+$\{k,j(k)\}$ si $j(k)\neq k$, la stricte positivité du déterminant principal
+$(1-M_{kk})(1-M_{jj})-M_{jk}^2>0$ contredit l'identité résultante
+$M_{kc}+M_{jc}-1<0$ tirée de $M_{kc}<0$ et $M_{jc}<0$. Ainsi $j(k)=k$
+pour chaque feuille $k$, d'où l'égalité critique
+$(1-M_{kc})^2=(1-M_{cc})(1-M_{kk})$, qui force $M_{c\bullet}=M_{k\bullet}$
+par rigidité positive semi-définie.
+\end{proof}
+
+Ces deux généralisations sont entièrement formalisées sans axiome
+supplémentaire dans \texttt{ZcvidUniversalPairMultiplicity.lean} et
+\texttt{ZcvidStarSpectralUniqueness.lean}
+(\texttt{universal\_pair\_unique\_forces\_equal\_rows},
+\texttt{complete\_graph\_spectral\_unique\_iff\_constant},
+\texttt{star\_spectral\_unique\_iff\_rows} et
+\texttt{star\_spectral\_unique\_iff\_constant}). Le script exact
+\texttt{check\_fixed\_scale\_families.py} vérifie 400 instances rationnelles
+($K_n$ pour $n\in\{2,3,4,5\}$ : 32 uniformes signées uniques, 128 non
+uniformes à solutions multiples dont 113 au-delà de la borne de lignes ;
+60 graphes non complets avec paire universelle conflictuelle ; étoiles
+$K_{1,m}$ pour $n\in\{2,3,4,5\}$ avec centre et départage aléatoires :
+30 uniformes signées uniques, 5 sans solution et 145 à solutions multiples
+dont 133 au-delà de la borne de lignes).
+
+L'unicité à une échelle spectrale fixée sur un graphe arbitraire (par
+exemple un chemin $P_4$ ou un cycle $C_4$) ainsi que l'originalité
+bibliographique restent à établir.
+
+\end{document}

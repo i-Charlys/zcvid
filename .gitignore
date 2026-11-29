@@ -14,3 +14,6 @@ tests/bench_latent_hybrid
 *.a
 *.lib
 *.pdb
+proofs/.mathlib4/
+proofs/__pycache__/
+proofs/.research-venv/

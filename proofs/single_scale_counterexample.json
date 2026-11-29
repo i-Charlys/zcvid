@@ -1,0 +1,27 @@
+{
+  "n": 4,
+  "feasible": [
+    0,
+    1,
+    2,
+    4,
+    5,
+    8,
+    10
+  ],
+  "v": [
+    "3",
+    "2",
+    "3",
+    "2"
+  ],
+  "h": "10/51",
+  "u": [
+    "10/17",
+    "20/51",
+    "10/17",
+    "20/51"
+  ],
+  "result": "unsat",
+  "note": "Prefix condition fails, but SMT says all positive biases have fixed points at this scale."
+}
