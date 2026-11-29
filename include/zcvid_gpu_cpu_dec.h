@@ -408,6 +408,7 @@ static inline int zcvid_gpu_dec_decode_frame(zcvid_gpu_dec_state_t *st,
 
   /* Pass 2: CSApply */
   uint32_t any_transform = 0u;
+  uint32_t any_harm = 0u;
   for (uint32_t rec_idx = 0; rec_idx + 1u < record_words; rec_idx += 2u) {
     uint32_t w0 = records[rec_idx + 0u];
     uint32_t w1 = records[rec_idx + 1u];
@@ -421,7 +422,7 @@ static inline int zcvid_gpu_dec_decode_frame(zcvid_gpu_dec_state_t *st,
         uint32_t b    = pid / 48u;
         uint32_t qp   = (w1 >> 16) & 0xFFu;
         uint32_t pred = (w1 >> 24) & 0xFFu;
-        if (b >= st->nblocks || qp > 51u || pred > 5u) continue;
+        if (b >= st->nblocks || qp > 51u || pred > 6u) continue;
         int32_t level = (int16_t)(w1 & 0xFFFFu);
         if (pred >= 4u) {
           if (level < -2047 || level > 2047) continue;
@@ -430,6 +431,7 @@ static inline int zcvid_gpu_dec_decode_frame(zcvid_gpu_dec_state_t *st,
           if (bx0 + 1u >= bw || by0 + 1u >= bh) continue;
           st->coef[pid] = zcvid_dec_tq8_dequant(level, qp);
           st->tflag[by0 * bw + bx0] = (uint8_t)(1u + pred);
+          if (pred == 6u) any_harm = 1u;
         } else {
           if (level < -255 || level > 255) continue;
           uint32_t r = TQ_ZZ[pid % 16u];
@@ -502,7 +504,7 @@ static inline int zcvid_gpu_dec_decode_frame(zcvid_gpu_dec_state_t *st,
   if (any_transform) {
     for (uint32_t b = 0; b < bw * bh; ++b) {
       uint32_t mode = st->tflag[b];
-      if (mode == 0u) continue;
+      if (mode == 0u || mode == 7u) continue;
       st->tflag[b] = 0u;
       uint32_t bx0 = b % bw;
       uint32_t by0 = b / bw;
@@ -598,6 +600,91 @@ static inline int zcvid_gpu_dec_decode_frame(zcvid_gpu_dec_state_t *st,
             int32_t rb = zcvid_dec_clamp_i32((int32_t)((pw >> 8) & 0xFFu) + res_pl[1][p8], 0, 255);
             int32_t rr = zcvid_dec_clamp_i32((int32_t)((pw >> 16) & 0xFFu) + res_pl[2][p8], 0, 255);
             st->cur_yuvd[idx] = (uint32_t)ry | ((uint32_t)rb << 8) | ((uint32_t)rr << 16) | (p->delta_min << 24);
+          }
+        }
+      }
+    }
+  }
+
+  /* Pass 2c: ZCRB 4-dir edge-weighted harmonic intra 8x8 DCT8 (mode == 7). */
+  if (any_harm) {
+    for (uint32_t b = 0u; b < bw * bh; ++b) {
+      if (st->tflag[b] != 7u) continue;
+      st->tflag[b] = 0u;
+      uint32_t bx0 = b % bw;
+      uint32_t by0 = b / bw;
+      int valid_sb = ((bx0 & 1u) == 0u) && ((by0 & 1u) == 0u) && (bx0 + 1u < bw) && (by0 + 1u < bh);
+      if (!valid_sb) continue;
+      uint32_t x0 = bx0 * 4u;
+      uint32_t y0 = by0 * 4u;
+      int inside8 = (x0 + 8u <= w) && (y0 + 8u <= h);
+      uint32_t bq[4] = { b, b + 1u, b + bw, b + bw + 1u };
+      int has_T = (y0 > 0u);
+      int has_B = (y0 + 8u < h);
+      int has_L = (x0 > 0u);
+      int has_R = (x0 + 8u < w);
+
+      for (uint32_t pl = 0u; pl < 3u; ++pl) {
+        int32_t w_in[64];
+        uint32_t csbf = 0u;
+        for (uint32_t q = 0u; q < 4u; ++q) {
+          uint32_t u0 = (q & 1u) * 4u;
+          uint32_t v0 = (q >> 1) * 4u;
+          uint32_t base_pid = bq[q] * 48u + pl * 16u;
+          int32_t nz_or = 0;
+          for (uint32_t k = 0u; k < 16u; ++k) {
+            int32_t cv = st->coef[base_pid + k];
+            st->coef[base_pid + k] = 0;
+            uint32_t r = TQ_ZZ[k];
+            w_in[(v0 + (r >> 2)) * 8u + (u0 + (r & 3u))] = cv;
+            nz_or |= cv;
+          }
+          if (nz_or != 0) csbf |= (1u << q);
+        }
+        if (!inside8) continue;
+
+        int32_t res_pl[64];
+        if (csbf != 0u) {
+          zcvid_dec_tq8_inverse(w_in, csbf, res_pl);
+        } else {
+          memset(res_pl, 0, sizeof(res_pl));
+        }
+
+        uint32_t sh = pl * 8u;
+        uint32_t clear_m = ~(0xFFu << sh);
+        int32_t T[8], B[8], L[8], R[8];
+        for (uint32_t i = 0u; i < 8u; ++i) {
+          uint32_t tw = has_T ? st->cur_yuvd[(y0 - 1u) * w + (x0 + i)]
+                              : (has_B ? st->cur_yuvd[(y0 + 8u) * w + (x0 + i)] : 0x00808080u);
+          uint32_t bw_p = has_B ? st->cur_yuvd[(y0 + 8u) * w + (x0 + i)]
+                                : (has_T ? st->cur_yuvd[(y0 - 1u) * w + (x0 + i)] : 0x00808080u);
+          uint32_t lw = has_L ? st->cur_yuvd[(y0 + i) * w + (x0 - 1u)]
+                              : (has_R ? st->cur_yuvd[(y0 + i) * w + (x0 + 8u)] : 0x00808080u);
+          uint32_t rw = has_R ? st->cur_yuvd[(y0 + i) * w + (x0 + 8u)]
+                              : (has_L ? st->cur_yuvd[(y0 + i) * w + (x0 - 1u)] : 0x00808080u);
+          T[i] = (int32_t)((tw >> sh) & 0xFFu);
+          B[i] = (int32_t)((bw_p >> sh) & 0xFFu);
+          L[i] = (int32_t)((lw >> sh) & 0xFFu);
+          R[i] = (int32_t)((rw >> sh) & 0xFFu);
+        }
+        for (uint32_t ly = 0u; ly < 8u; ++ly) {
+          int32_t lv = L[ly], rv = R[ly];
+          for (uint32_t lx = 0u; lx < 8u; ++lx) {
+            int32_t tv = T[lx], bv = B[lx];
+            int32_t dh = lv - rv; if (dh < 0) dh = -dh; dh += 2;
+            int32_t wv = dh * dh;
+            int32_t dv = tv - bv; if (dv < 0) dv = -dv; dv += 2;
+            int32_t wh = dv * dv;
+            int32_t pv = (int32_t)(7u - ly) * tv + (int32_t)(ly + 1u) * bv;
+            int32_t ph = (int32_t)(7u - lx) * lv + (int32_t)(lx + 1u) * rv;
+            int32_t den = 8 * (wv + wh);
+            int32_t harm = zcvid_dec_clamp_i32((pv * wv + ph * wh + (den >> 1)) / den, 0, 255);
+            uint32_t idx = (y0 + ly) * w + (x0 + lx);
+            uint32_t nv = (uint32_t)zcvid_dec_clamp_i32(harm + res_pl[ly * 8u + lx], 0, 255);
+            uint32_t pw = (pl == 0u) ? 0x00808080u : st->cur_yuvd[idx];
+            uint32_t out_w = (pw & clear_m) | (nv << sh);
+            if (pl == 0u) out_w = (out_w & 0x00FFFFFFu) | (p->delta_min << 24);
+            st->cur_yuvd[idx] = out_w;
           }
         }
       }

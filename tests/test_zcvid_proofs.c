@@ -2192,6 +2192,55 @@ static void prove_parallel_intra_and_weil_mv(void) {
         zcvid_gpu_dec_destroy(&ms);
     }
 
+    /* 6. Verify pred=6 (ZCRB 2-pass harmonic DCT8 intra, mode=7) in CPU decoder:
+     *    Red neighbors finalize in Pass 2b before Black pred=6 executes in Pass 2c,
+     *    including top-border fallback and zero-residual (csbf==0) harmonic fill across Y/Cb/Cr. */
+    {
+        enum { ZW = 32, ZH = 32, ZBW = 8 };
+        zcvid_gpu_dec_state_t zs;
+        assert(zcvid_gpu_dec_init(&zs, ZW, ZH) == 0);
+        zcvid_gpu_dec_reset(&zs, 128U, 4U);
+        zcvid_gpu_dec_params_t zp = { ZW, ZH, 4U, 32U, 256U, 128U, 1U, 0U };
+
+        /* Encode 3 Red DCT8 blocks around Black (sbx=1,sby=0 -> x0=8,y0=0) and
+         * Black (sbx=1,sby=2 -> x0=8,y0=16):
+         * - Red (0,0) -> b=0: Y DC=+8 -> uniform 128+8=136
+         * - Red (2,0) -> b=4: Y DC=-8 -> uniform 128-8=120
+         * - Red (1,1) -> b=ZBW*2 + 2 = 18: Y DC=+4 -> uniform 132
+         * - Black (1,0) -> b=2, pred=6, zero level=0 (must write harmonic gradient on Y,Cb,Cr)
+         * - Black (1,2) -> b=ZBW*4 + 2 = 34, pred=6, DC=+2 on Y (+2 residual on harmonic) */
+        const uint32_t zrecs[] = {
+            0xF0000000u | (0u * 48u + 0u),  ((uint32_t)(uint16_t)(int16_t)4)  | (24u << 16) | (4u << 24),
+            0xF0000000u | (4u * 48u + 0u),  ((uint32_t)(uint16_t)(int16_t)-4) | (24u << 16) | (4u << 24),
+            0xF0000000u | (18u * 48u + 0u), ((uint32_t)(uint16_t)(int16_t)2)  | (24u << 16) | (4u << 24),
+            0xF0000000u | (18u * 48u + 16u),((uint32_t)(uint16_t)(int16_t)6)  | (24u << 16) | (4u << 24),
+            0xF0000000u | (2u * 48u + 0u),  0u | (24u << 16) | (6u << 24),
+            0xF0000000u | (34u * 48u + 0u), ((uint32_t)(uint16_t)(int16_t)2)  | (24u << 16) | (6u << 24),
+        };
+        /* Also test pass-ordering invariance: put Black pred=6 records BEFORE Red pred=4 records! */
+        const uint32_t zrecs_rev[] = {
+            zrecs[8], zrecs[9], zrecs[10], zrecs[11],
+            zrecs[0], zrecs[1], zrecs[2], zrecs[3], zrecs[4], zrecs[5], zrecs[6], zrecs[7]
+        };
+        assert(zcvid_gpu_dec_decode_frame(&zs, &zp, NULL, zrecs_rev, 12U) == 0);
+
+        /* In Black (1,0) at (x0=8, y0=0): L=Red(0,0), R=Red(2,0), B=Red(1,1), has_T=0 => T=B.
+         * So Cb of Red(1,1) > 128 must propagate into Cb of Black(1,0) even though zrecs[9] had level=0! */
+        uint32_t px_top_mid = zs.prev_yuvd[3U * ZW + 11U];
+        uint32_t y_red0 = zs.prev_yuvd[0U * ZW + 0U] & 0xFFU;
+        uint32_t y_red2 = zs.prev_yuvd[0U * ZW + 16U] & 0xFFU;
+        uint32_t y_mid  = px_top_mid & 0xFFU;
+        uint32_t cb_mid = (px_top_mid >> 8) & 0xFFU;
+        assert(y_red0 > 128U && y_red2 < 128U);
+        assert(y_mid < y_red0 && y_mid > y_red2);
+        assert(cb_mid > 128U);
+
+        /* Verify Black (1,2) with non-zero residual differs cleanly from zero-residual default (128). */
+        uint32_t y_blk12 = zs.prev_yuvd[18U * ZW + 12U] & 0xFFU;
+        assert(y_blk12 > 130U);
+        zcvid_gpu_dec_destroy(&zs);
+    }
+
     printf("PROVEN (ZCRB + ZCMV 0-mismatch, RD wins, mv16 CPUdec exact, 500 fuzzed streams safe)\n");
 }
 

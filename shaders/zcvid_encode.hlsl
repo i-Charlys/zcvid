@@ -94,6 +94,10 @@ bool TqIsSceneCut() {
     return (nt > 0u) && (g_out_counter.Load(8) * 3u >= nt);
 }
 
+bool TqZcrbActive() {
+    return ((mode_flags & 1024u) != 0u) && TqIsSceneCut();
+}
+
 uint TqSceneCutQp() {
     uint nb = ((width + 3u) >> 2) * ((height + 3u) >> 2);
     if (max_record_words == 0u || max_record_words >= nb * 3u) return max(tq_qp, 28u);
@@ -152,7 +156,14 @@ uint TqInterCap() {
                                                  : (dct8_cut ? 4u : 3u);
         uint cut_cap = nb * cut_mult;
         if (cut_cap > max_safe) cut_cap = max_safe;
-        return max(base_cap, cut_cap);
+        base_cap = max(base_cap, cut_cap);
+    }
+    if (TqZcrbActive()) {
+        if (g_tq_scratch[TqMisc() + 7u] == 0u) {
+            return ((base_cap * 52u) / 100u) & ~1u;
+        }
+        uint used = g_tq_scratch[TqMisc() + 5u];
+        return (base_cap > used) ? ((base_cap - used) & ~1u) : 0u;
     }
     return base_cap;
 }
@@ -1185,6 +1196,7 @@ void CSSubTileMV(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint ty = gid.y;
     if (tx >= tiles_x || ty >= tiles_y) return;
 
+    bool qpel = (mode_flags & 16u) != 0u;
     uint tidx = ty * tiles_x + tx;
     int2 m0 = g_prev_mvs[tidx];
     int2 mL = g_prev_mvs[ty * tiles_x + ((tx > 0u) ? tx - 1u : tx)];
@@ -1199,11 +1211,11 @@ void CSSubTileMV(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     cands[3] = mR;
     cands[4] = mU;
     cands[5] = mD;
-    int qstep = 1;
-    cands[6] = m0 + int2( qstep, 0);
-    cands[7] = m0 + int2(-qstep, 0);
-    cands[8] = m0 + int2(0,  qstep);
-    cands[9] = m0 + int2(0, -qstep);
+    int hstep = qpel ? 2 : 1;
+    cands[6] = m0 + int2( hstep, 0);
+    cands[7] = m0 + int2(-hstep, 0);
+    cands[8] = m0 + int2(0,  hstep);
+    cands[9] = m0 + int2(0, -hstep);
 
     uint q    = gtid.x >> 4;
     uint lane = gtid.x & 15u;
@@ -1247,11 +1259,11 @@ void CSSubTileMV(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint best_score = sad_self;
     int2 best_mv = m0;
 
+    // Stage 1: merge (0,0,L,R,U,D) + half-pel bridge (+-2 qpel).
     [loop] for (uint k = 1u; k < 10u; k++) {
         int2 ck = cands[k];
-        // Uniform skip across all 64 lanes when candidate duplicates m0 or exceeds bounds.
         if (ck.x == m0.x && ck.y == m0.y) continue;
-        if (abs(ck.x) > 512 || abs(ck.y) > 512) continue;
+        if (abs(ck.x) > 508 || abs(ck.y) > 508) continue;
 
         uint s = 0u;
         if (q_valid) {
@@ -1271,7 +1283,8 @@ void CSSubTileMV(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
         if (lane == 0u && q_valid) {
             uint qsad = gs_sad_red[gtid.x] + gs_sad_red[gtid.x + 1u];
-            uint pen = (k <= 5u) ? (48u + tq_qp * 2u) : (40u + tq_qp * 2u);
+            uint l1m = (uint)(abs(ck.x - m0.x) + abs(ck.y - m0.y));
+            uint pen = (l1m <= 2u) ? (12u + tq_qp) : (48u + tq_qp * 2u);
             uint score = qsad + pen;
             if (score < best_score) {
                 best_score = score;
@@ -1279,6 +1292,62 @@ void CSSubTileMV(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             }
         }
         GroupMemoryBarrierWithGroupSync();
+    }
+
+    // Stage 2: broadcast Stage-1 quadrant winner across all 16 lanes and run
+    // closed-loop 8-neighbor +-1 qpel lock around it.
+    if (qpel) {
+        if (lane == 0u) {
+            gs_cand_mv[q] = best_mv;
+            gs_sad_red[60u + q] = (best_mv.x == m0.x && best_mv.y == m0.y) ? best_score : (best_score - ((uint)(abs(best_mv.x - m0.x) + abs(best_mv.y - m0.y)) <= 2u ? (12u + tq_qp) : (48u + tq_qp * 2u)));
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        int2 center_mv = gs_cand_mv[q];
+        uint base_sad  = gs_sad_red[60u + q];
+        uint base_pen  = (center_mv.x == m0.x && center_mv.y == m0.y) ? 0u
+                       : (((uint)(abs(center_mv.x - m0.x) + abs(center_mv.y - m0.y)) <= 2u) ? (12u + tq_qp) : (48u + tq_qp * 2u));
+        best_score = base_sad + base_pen;
+        best_mv    = center_mv;
+
+        static const int2 QOFF[8] = {
+            int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1),
+            int2(-1, -1), int2( 1, -1), int2(-1,  1), int2( 1,  1)
+        };
+        [loop] for (uint n = 0u; n < 8u; n++) {
+            int2 qmv = center_mv + QOFF[n];
+            bool qok = q_valid && (abs(qmv.x) <= 508) && (abs(qmv.y) <= 508) &&
+                       (qmv.x != m0.x || qmv.y != m0.y);
+            uint sq = 0u;
+            if (qok) {
+                int2 mq = MvQ(qmv);
+                int r0 = (int)(FetchRefQ(px0, py0, mq) & 0xFFu);
+                int r1 = (int)(FetchRefQ(px1, py1, mq) & 0xFFu);
+                sq = (uint)(abs(cy0 - r0) + abs(cy1 - r1));
+            }
+            gs_sad_red[gtid.x] = sq;
+            GroupMemoryBarrierWithGroupSync();
+            if (lane < 8u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 8u];
+            GroupMemoryBarrierWithGroupSync();
+            if (lane < 4u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 4u];
+            GroupMemoryBarrierWithGroupSync();
+            if (lane < 2u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 2u];
+            GroupMemoryBarrierWithGroupSync();
+
+            if (lane == 0u && qok) {
+                uint qsad = gs_sad_red[gtid.x] + gs_sad_red[gtid.x + 1u];
+                uint l1m = (uint)(abs(qmv.x - m0.x) + abs(qmv.y - m0.y));
+                uint pen = (l1m <= 2u) ? (8u + (tq_qp >> 1))
+                         : (l1m <= 4u) ? (14u + tq_qp)
+                                       : (48u + tq_qp * 2u);
+                uint score = qsad + pen;
+                if (score < best_score) {
+                    best_score = score;
+                    best_mv = qmv;
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
 
     if (lane == 0u && q_valid) {
@@ -1902,6 +1971,7 @@ void CSEncode(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 groupshared uint gs_tq[64];
 groupshared uint gs_hist[16];
 groupshared uint gs_stage_base;
+groupshared uint gs_skip_pass;
 groupshared uint gs_overflow_w;
 groupshared uint gs_any_try8;
 groupshared int  gs_it_c[1024]; // 64 threads x 16 ints for spill-free CSIntraT inverse
@@ -1926,7 +1996,20 @@ groupshared uint gs_dct8_lv[1536];  // 64 lanes x 24 uints (3 planes x 8 packed 
 groupshared uint gs_sb_n8[64];      // per-lane non-zero DCT8 coef count
 groupshared uint gs_sb_sad8[64];    // per-lane SAD / AC-SAD
 groupshared uint gs_sb_sad8_128[64];
+groupshared uint gs_sb_sadh[64];    // per-lane ZCRB 4-dir harmonic SAD (Pass B)
 groupshared uint gs_sb_sumy[64];
+
+int HarmPred8Pixel(int tv, int bv, int lv, int rv, uint lx, uint ly) {
+    int dh = abs(lv - rv) + 2;
+    int wv = dh * dh;
+    int dv = abs(tv - bv) + 2;
+    int wh = dv * dv;
+    int pv = (int)(7u - ly) * tv + (int)(ly + 1u) * bv;
+    int ph = (int)(7u - lx) * lv + (int)(lx + 1u) * rv;
+    int den = 8 * (wv + wh);
+    int val = (pv * wv + ph * wh + (den >> 1)) / den;
+    return clamp(val, 0, 255);
+}
 groupshared uint gs_sb_qpy8[16];
 groupshared uint gs_sb_qpc8[16];
 groupshared uint gs_sb_slot8[16];   // staging slot0 for winning DCT8 superblock
@@ -2075,8 +2158,30 @@ void CSTqClear(uint3 gtid : SV_GroupThreadID) {
     }
 }
 
+[numthreads(32, 1, 1)]
+void CSTqPassBInit(uint3 gtid : SV_GroupThreadID) {
+    uint m = TqMisc();
+    if (!TqZcrbActive()) {
+        if (gtid.x == 0u) g_tq_scratch[m + 7u] = 2u;
+        return;
+    }
+    if (gtid.x == 0u) {
+        uint total_a = max(g_tq_scratch[m + 2u], g_tq_scratch[m + 3u]);
+        g_tq_scratch[m + 5u] = total_a;
+        g_tq_scratch[m + 6u] = g_tq_scratch[m + 0u];
+        g_tq_scratch[m + 7u] = 1u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gtid.x < 21u) {
+        g_tq_scratch[TqHist() + gtid.x] = 0u;
+    }
+}
+
 [numthreads(64, 1, 1)]
 void CSIntraTCount(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    if (gtid.x == 0u) gs_skip_pass = g_tq_scratch[TqMisc() + 7u];
+    GroupMemoryBarrierWithGroupSync();
+    if (gs_skip_pass == 2u) return;
     if (gtid.x < 16u) {
         gs_hist[gtid.x] = 0u;
         gs_sb_win8[gtid.x] = 0u;
@@ -2095,6 +2200,7 @@ void CSIntraTCount(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uin
     gs_sb_n8[gtid.x] = 0u;
     gs_sb_sad8[gtid.x] = 0u;
     gs_sb_sad8_128[gtid.x] = 0u;
+    gs_sb_sadh[gtid.x] = 0u;
     gs_sb_sumy[gtid.x] = 0u;
     GroupMemoryBarrierWithGroupSync();
 
@@ -2113,6 +2219,15 @@ void CSIntraTCount(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uin
         x0 = (b % bw) * 4u;
         y0 = (b / bw) * 4u;
         valid4 = (x0 + 4u <= width) && (y0 + 4u <= height);
+    }
+
+    bool zcrb_en = TqZcrbActive();
+    bool pass_b = zcrb_en && (g_tq_scratch[TqMisc() + 7u] == 1u);
+    bool is_black_sb = in_sb && ((((x0 >> 3) + (y0 >> 3)) & 1u) != 0u);
+    bool pass_active = !zcrb_en || (pass_b ? is_black_sb : !is_black_sb);
+    if (!pass_active) {
+        in_sb = false;
+        valid4 = false;
     }
 
     bool is_cut = TqIsSceneCut();
@@ -2259,6 +2374,36 @@ void CSIntraTCount(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uin
             gs_sb_sad8[gtid.x] = (uint)sad;
             gs_sb_sad8_128[gtid.x] = (uint)sad_128;
             gs_sb_sumy[gtid.x] = (uint)sum_sy;
+            if (pass_b) {
+                uint x0_sb = x0 & ~7u;
+                uint y0_sb = y0 & ~7u;
+                bool has_T = (y0_sb > 0u);
+                bool has_B = (y0_sb + 8u < height);
+                bool has_L = (x0_sb > 0u);
+                bool has_R = (x0_sb + 8u < width);
+                uint qx0 = (lane & 1u) * 4u;
+                uint qy0 = (lane >> 1) * 4u;
+                int T0[4], B0[4], L0[4], R0[4];
+                [unroll] for (uint k0 = 0u; k0 < 4u; k0++) {
+                    uint kx = x0_sb + qx0 + k0;
+                    uint ky = y0_sb + qy0 + k0;
+                    T0[k0] = (int)((has_T ? g_cur_yuvd[(y0_sb - 1u) * width + kx]
+                                          : (has_B ? g_cur_yuvd[(y0_sb + 8u) * width + kx] : 0x00808080u)) & 0xFFu);
+                    B0[k0] = (int)((has_B ? g_cur_yuvd[(y0_sb + 8u) * width + kx]
+                                          : (has_T ? g_cur_yuvd[(y0_sb - 1u) * width + kx] : 0x00808080u)) & 0xFFu);
+                    L0[k0] = (int)((has_L ? g_cur_yuvd[ky * width + (x0_sb - 1u)]
+                                          : (has_R ? g_cur_yuvd[ky * width + (x0_sb + 8u)] : 0x00808080u)) & 0xFFu);
+                    R0[k0] = (int)((has_R ? g_cur_yuvd[ky * width + (x0_sb + 8u)]
+                                          : (has_L ? g_cur_yuvd[ky * width + (x0_sb - 1u)] : 0x00808080u)) & 0xFFu);
+                }
+                int sad_h = 0;
+                [unroll] for (uint jh = 0u; jh < 16u; jh++) {
+                    uint ux = jh & 3u, vy = jh >> 2;
+                    int pv_h = HarmPred8Pixel(T0[ux], B0[ux], L0[vy], R0[vy], qx0 + ux, qy0 + vy);
+                    sad_h += abs((int)(sp[jh] & 0xFFu) - pv_h);
+                }
+                gs_sb_sadh[gtid.x] = (uint)sad_h;
+            }
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -2290,8 +2435,18 @@ void CSIntraTCount(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uin
                     ac_sad8 = (gs_sb_sumy[base4] + gs_sb_sumy[base4 + 1u] +
                                gs_sb_sumy[base4 + 2u] + gs_sb_sumy[base4 + 3u]) >> 2;
                 }
-                bool is_inter8 = !is_cut && !hit_roll && allow_inter && (sad8_128 + 128u >= sad8);
-                pred8 = is_inter8 ? 5u : 4u;
+                bool use_harm = false;
+                uint sad8_best_intra = sad8_128;
+                if (pass_b) {
+                    uint sad8_harm = gs_sb_sadh[base4] + gs_sb_sadh[base4 + 1u] +
+                                     gs_sb_sadh[base4 + 2u] + gs_sb_sadh[base4 + 3u];
+                    if (sad8_harm + 16u < sad8_128) {
+                        use_harm = true;
+                        sad8_best_intra = sad8_harm;
+                    }
+                }
+                bool is_inter8 = !is_cut && !hit_roll && allow_inter && (sad8_best_intra + 128u >= sad8);
+                pred8 = is_inter8 ? 5u : (use_harm ? 6u : 4u);
                 uint q8_src = is_cut ? AqAdjustCutQp(eff_tq_qp, ac_sad8)
                                      : (hit_roll ? clamp(eff_tq_qp, 12u, 42u) : eff_tq_qp);
                 qp_y8 = clamp(q8_src, 12u, 51u);
@@ -2305,6 +2460,7 @@ void CSIntraTCount(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uin
 
             uint p8_mode = gs_sb_pred8[sbid];
             bool is_inter8 = ((p8_mode & 1u) != 0u);
+            bool is_harm8 = (p8_mode == 6u);
             uint qy_s = gs_sb_qpy8[sbid];
             uint qc_s = gs_sb_qpc8[sbid];
             uint sb_base = sbid * 64u;
@@ -2321,10 +2477,38 @@ void CSIntraTCount(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uin
             [unroll] for (uint pl = 0u; pl < 3u; pl++) {
                 uint sh = pl * 8u;
                 if (try_8x8) {
-                    [unroll] for (uint j = 0u; j < 16u; j++) {
-                        int sv = (int)((sp[j] >> sh) & 0xFFu);
-                        int pv = is_inter8 ? (int)((pp[j] >> sh) & 0xFFu) : 128;
-                        gs_dct8[sb_base + (qy0 + (j >> 2)) * 8u + (qx0 + (j & 3u))] = sv - pv;
+                    if (is_harm8) {
+                        uint x0_sb = x0 & ~7u;
+                        uint y0_sb = y0 & ~7u;
+                        bool has_T = (y0_sb > 0u);
+                        bool has_B = (y0_sb + 8u < height);
+                        bool has_L = (x0_sb > 0u);
+                        bool has_R = (x0_sb + 8u < width);
+                        int Tp[4], Bp[4], Lp[4], Rp[4];
+                        [unroll] for (uint kp = 0u; kp < 4u; kp++) {
+                            uint kx = x0_sb + qx0 + kp;
+                            uint ky = y0_sb + qy0 + kp;
+                            Tp[kp] = (int)(((has_T ? g_cur_yuvd[(y0_sb - 1u) * width + kx]
+                                                   : (has_B ? g_cur_yuvd[(y0_sb + 8u) * width + kx] : 0x00808080u)) >> sh) & 0xFFu);
+                            Bp[kp] = (int)(((has_B ? g_cur_yuvd[(y0_sb + 8u) * width + kx]
+                                                   : (has_T ? g_cur_yuvd[(y0_sb - 1u) * width + kx] : 0x00808080u)) >> sh) & 0xFFu);
+                            Lp[kp] = (int)(((has_L ? g_cur_yuvd[ky * width + (x0_sb - 1u)]
+                                                   : (has_R ? g_cur_yuvd[ky * width + (x0_sb + 8u)] : 0x00808080u)) >> sh) & 0xFFu);
+                            Rp[kp] = (int)(((has_R ? g_cur_yuvd[ky * width + (x0_sb + 8u)]
+                                                   : (has_L ? g_cur_yuvd[ky * width + (x0_sb - 1u)] : 0x00808080u)) >> sh) & 0xFFu);
+                        }
+                        [unroll] for (uint j = 0u; j < 16u; j++) {
+                            uint ux = j & 3u, vy = j >> 2;
+                            int sv = (int)((sp[j] >> sh) & 0xFFu);
+                            int pv = HarmPred8Pixel(Tp[ux], Bp[ux], Lp[vy], Rp[vy], qx0 + ux, qy0 + vy);
+                            gs_dct8[sb_base + (qy0 + vy) * 8u + (qx0 + ux)] = sv - pv;
+                        }
+                    } else {
+                        [unroll] for (uint j = 0u; j < 16u; j++) {
+                            int sv = (int)((sp[j] >> sh) & 0xFFu);
+                            int pv = is_inter8 ? (int)((pp[j] >> sh) & 0xFFu) : 128;
+                            gs_dct8[sb_base + (qy0 + (j >> 2)) * 8u + (qx0 + (j & 3u))] = sv - pv;
+                        }
                     }
                 }
                 GroupMemoryBarrierWithGroupSync();
@@ -2712,6 +2896,9 @@ void CSIntraTCount(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uin
 
 [numthreads(64, 1, 1)]
 void CSTqMid(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    if (gtid.x == 0u) gs_skip_pass = g_tq_scratch[TqMisc() + 7u];
+    GroupMemoryBarrierWithGroupSync();
+    if (gs_skip_pass == 2u) return;
     if (gtid.x == 0u) {
         uint cap = TqInterCap();
         uint acc = 0u;
@@ -2783,6 +2970,9 @@ void ScanArray(uint t, uint src_base, uint dst_base, bool store_hi_total) {
 
 [numthreads(1024, 1, 1)]
 void CSTqScanA(uint3 gtid : SV_GroupThreadID) {
+    if (gtid.x == 0u) gs_skip_pass = g_tq_scratch[TqMisc() + 7u];
+    GroupMemoryBarrierWithGroupSync();
+    if (gs_skip_pass == 2u) return;
     ScanArray(gtid.x, TqSumsHi(), TqBasesHi(), true);
     GroupMemoryBarrierWithGroupSync();
     ScanArray(gtid.x, TqSumsEq(), TqBasesEq(), false);
@@ -2790,6 +2980,9 @@ void CSTqScanA(uint3 gtid : SV_GroupThreadID) {
 
 [numthreads(64, 1, 1)]
 void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    if (gtid.x == 0u) gs_skip_pass = g_tq_scratch[TqMisc() + 7u];
+    GroupMemoryBarrierWithGroupSync();
+    if (gs_skip_pass == 2u) return;
     uint p = TqPositions();
     uint cap = TqInterCap();
     uint cut = g_tq_scratch[TqMisc() + 4u];
@@ -2809,10 +3002,16 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     uint bw = (width + 3u) >> 2;
     uint bh = (height + 3u) >> 2;
     uint nb = bw * bh;
+    bool zcrb_en = TqZcrbActive();
+    bool pass_b = zcrb_en && (g_tq_scratch[TqMisc() + 7u] == 1u);
+    uint out_base = pass_b ? g_tq_scratch[TqMisc() + 5u] : 0u;
     if ((gs_hist[1] | gs_hist[2]) == 0u) {
         if (dtid.x < nb) {
             bool dummy_sb = false;
-            g_tflag_out[TqBlockOfSlot(dtid.x, dummy_sb)] = 0u;
+            uint zb = TqBlockOfSlot(dtid.x, dummy_sb);
+            bool zb_black = dummy_sb && ((((zb % bw) >> 1) + ((zb / bw) >> 1)) & 1u) != 0u;
+            bool z_active = !zcrb_en || (pass_b ? zb_black : !zb_black);
+            if (z_active) g_tflag_out[zb] = 0u;
         }
         return;
     }
@@ -2836,9 +3035,12 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     uint lane = gtid.x & 3u;
 
     bool in_sb = false;
+    bool pass_active = false;
     uint b = 0u;
     if (dtid.x < nb) {
         b = TqBlockOfSlot(dtid.x, in_sb);
+        bool is_black_sb = in_sb && (((((b % bw) >> 1) + ((b / bw) >> 1)) & 1u) != 0u);
+        pass_active = !zcrb_en || (pass_b ? is_black_sb : !is_black_sb);
         if (ok) {
             uint from = g_tq_scratch[p + dtid.x];
             uint x0 = (b % bw) * 4u;
@@ -2848,10 +3050,10 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             bool is_8x8 = (pred_mode >= 2u);
             bool is_dct8 = (pred_mode >= 4u);
             if (is_8x8 && in_sb) {
-                gs_it_ok8[sbid] = is_dct8 ? (is_inter ? 3u : 2u) : 1u;
+                gs_it_ok8[sbid] = is_dct8 ? ((pred_mode == 6u) ? 4u : (is_inter ? 3u : 2u)) : 1u;
                 if (is_dct8) {
                     gs_it_from8[sbid] = from;
-                    gs_it_dst8[sbid] = dst;
+                    gs_it_dst8[sbid] = out_base + dst;
                     gs_it_w8[sbid] = w;
                     gs_it_b8[sbid] = b;
                     gs_hist[4] = 1u;
@@ -2876,8 +3078,8 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                         uint pid = rw0 & 0x0FFFFFFFu;
                         if (pid >= pl_hi) break;
                         uint rw1 = g_tq_stage[from + cur + 1u];
-                        g_out_records[dst + cur]      = rw0;
-                        g_out_records[dst + cur + 1u] = rw1;
+                        g_out_records[out_base + dst + cur]      = rw0;
+                        g_out_records[out_base + dst + cur + 1u] = rw1;
                         cur += 2u;
                         int level = (int)(rw1 << 16) >> 16;
                         if (level != 0) {
@@ -2919,8 +3121,8 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                         uint pid = rw0 & 0x0FFFFFFFu;
                         if (pid >= pl_hi) break;
                         uint rw1 = g_tq_stage[from + cur + 1u];
-                        g_out_records[dst + cur]      = rw0;
-                        g_out_records[dst + cur + 1u] = rw1;
+                        g_out_records[out_base + dst + cur]      = rw0;
+                        g_out_records[out_base + dst + cur + 1u] = rw1;
                         cur += 2u;
                         int level = (int)(rw1 << 16) >> 16;
                         if (level != 0) {
@@ -2955,11 +3157,12 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // 4-lane parallel Exact 8x8 Factored HEVC IDCT8 reconstruction (pred = 4 intra / 5 inter).
+    // 4-lane parallel Exact 8x8 Factored HEVC IDCT8 reconstruction (pred = 4 intra / 5 inter / 6 harm).
     if (gs_hist[4] != 0u) {
         uint ok8_m = gs_it_ok8[sbid];
         bool do_dct8 = (ok8_m >= 2u);
         bool is_inter8 = (ok8_m == 3u);
+        bool is_harm8 = (ok8_m == 4u);
         uint from8 = gs_it_from8[sbid];
         uint dst8 = gs_it_dst8[sbid];
         uint w8 = gs_it_w8[sbid];
@@ -2969,6 +3172,10 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         uint qx0 = (lane & 1u) * 4u;
         uint qy0 = (lane >> 1) * 4u;
         uint sb_base = sbid * 64u;
+        bool has_T8 = (y0_sb > 0u);
+        bool has_B8 = (y0_sb + 8u < height);
+        bool has_L8 = (x0_sb > 0u);
+        bool has_R8 = (x0_sb + 8u < width);
 
         // Cooperatively copy all records of this 8x8 DCT8 superblock to g_out_records.
         if (do_dct8) {
@@ -3029,40 +3236,80 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             }
             GroupMemoryBarrierWithGroupSync();
 
-            if (nz_pl) {
-                [unroll] for (uint cc = 0u; cc < 2u; cc++) {
-                    uint cb = sb_base + lane * 2u + cc;
-                    int c0 = gs_dct8[cb + 0u],  c1 = gs_dct8[cb + 8u],  c2 = gs_dct8[cb + 16u], c3 = gs_dct8[cb + 24u];
-                    int c4 = gs_dct8[cb + 32u], c5 = gs_dct8[cb + 40u], c6 = gs_dct8[cb + 48u], c7 = gs_dct8[cb + 56u];
-                    Dct8Inv1D(c0, c1, c2, c3, c4, c5, c6, c7, 2048, 12);
-                    gs_dct8[cb + 0u]  = c0; gs_dct8[cb + 8u]  = c1; gs_dct8[cb + 16u] = c2; gs_dct8[cb + 24u] = c3;
-                    gs_dct8[cb + 32u] = c4; gs_dct8[cb + 40u] = c5; gs_dct8[cb + 48u] = c6; gs_dct8[cb + 56u] = c7;
-                }
-            }
-            GroupMemoryBarrierWithGroupSync();
-
             if (do_dct8) {
                 uint sh = pl * 8u;
                 uint clear_m = ~(0xFFu << sh);
-                if (nz_pl) {
-                    [unroll] for (uint j = 0u; j < 16u; j++) {
-                        uint lx = qx0 + (j & 3u);
-                        uint ly = qy0 + (j >> 2);
-                        uint idx = (y0_sb + ly) * width + x0_sb + lx;
-                        uint pw = (pl == 0u) ? (is_inter8 ? g_pred_yuvd[idx] : 0x00808080u) : g_cur_yuvd[idx];
-                        int pv = (int)((pw >> sh) & 0xFFu);
-                        uint nv = (uint)clamp(pv + gs_dct8[sb_base + ly * 8u + lx], 0, 255);
-                        uint out_w = (pw & clear_m) | (nv << sh);
-                        if (pl == 0u) out_w = (out_w & 0x00FFFFFFu) | (delta_min << 24);
-                        g_cur_yuvd[idx] = out_w;
+                if (is_harm8) {
+                    int L_p[8], R_p[8];
+                    if (nz_pl || true) {
+                        [unroll] for (uint iy = 0u; iy < 8u; iy++) {
+                            uint row_y = y0_sb + iy;
+                            L_p[iy] = (int)(((has_L8 ? g_cur_yuvd[row_y * width + (x0_sb - 1u)]
+                                                     : (has_R8 ? g_cur_yuvd[row_y * width + (x0_sb + 8u)] : 0x00808080u)) >> sh) & 0xFFu);
+                            R_p[iy] = (int)(((has_R8 ? g_cur_yuvd[row_y * width + (x0_sb + 8u)]
+                                                     : (has_L8 ? g_cur_yuvd[row_y * width + (x0_sb - 1u)] : 0x00808080u)) >> sh) & 0xFFu);
+                        }
+                    }
+                    [unroll] for (uint cc = 0u; cc < 2u; cc++) {
+                        uint lx = lane * 2u + cc;
+                        uint col_x = x0_sb + lx;
+                        int tv = (int)(((has_T8 ? g_cur_yuvd[(y0_sb - 1u) * width + col_x]
+                                                : (has_B8 ? g_cur_yuvd[(y0_sb + 8u) * width + col_x] : 0x00808080u)) >> sh) & 0xFFu);
+                        int bv = (int)(((has_B8 ? g_cur_yuvd[(y0_sb + 8u) * width + col_x]
+                                                : (has_T8 ? g_cur_yuvd[(y0_sb - 1u) * width + col_x] : 0x00808080u)) >> sh) & 0xFFu);
+                        if (nz_pl) {
+                            uint cb = sb_base + lx;
+                            int c0 = gs_dct8[cb + 0u],  c1 = gs_dct8[cb + 8u],  c2 = gs_dct8[cb + 16u], c3 = gs_dct8[cb + 24u];
+                            int c4 = gs_dct8[cb + 32u], c5 = gs_dct8[cb + 40u], c6 = gs_dct8[cb + 48u], c7 = gs_dct8[cb + 56u];
+                            Dct8Inv1D(c0, c1, c2, c3, c4, c5, c6, c7, 2048, 12);
+                            int col_v[8] = { c0, c1, c2, c3, c4, c5, c6, c7 };
+                            [unroll] for (uint ly = 0u; ly < 8u; ly++) {
+                                uint idx = (y0_sb + ly) * width + col_x;
+                                int pv = HarmPred8Pixel(tv, bv, L_p[ly], R_p[ly], lx, ly);
+                                uint nv = (uint)clamp(pv + col_v[ly], 0, 255);
+                                uint pw = (pl == 0u) ? 0x00808080u : g_cur_yuvd[idx];
+                                uint out_w = (pw & clear_m) | (nv << sh);
+                                if (pl == 0u) out_w = (out_w & 0x00FFFFFFu) | (delta_min << 24);
+                                g_cur_yuvd[idx] = out_w;
+                            }
+                        } else {
+                            [unroll] for (uint ly = 0u; ly < 8u; ly++) {
+                                uint idx = (y0_sb + ly) * width + col_x;
+                                uint nv = (uint)HarmPred8Pixel(tv, bv, L_p[ly], R_p[ly], lx, ly);
+                                uint pw = (pl == 0u) ? 0x00808080u : g_cur_yuvd[idx];
+                                uint out_w = (pw & clear_m) | (nv << sh);
+                                if (pl == 0u) out_w = (out_w & 0x00FFFFFFu) | (delta_min << 24);
+                                g_cur_yuvd[idx] = out_w;
+                            }
+                        }
+                    }
+                } else if (nz_pl) {
+                    [unroll] for (uint cc = 0u; cc < 2u; cc++) {
+                        uint lx = lane * 2u + cc;
+                        uint cb = sb_base + lx;
+                        int c0 = gs_dct8[cb + 0u],  c1 = gs_dct8[cb + 8u],  c2 = gs_dct8[cb + 16u], c3 = gs_dct8[cb + 24u];
+                        int c4 = gs_dct8[cb + 32u], c5 = gs_dct8[cb + 40u], c6 = gs_dct8[cb + 48u], c7 = gs_dct8[cb + 56u];
+                        Dct8Inv1D(c0, c1, c2, c3, c4, c5, c6, c7, 2048, 12);
+                        int col_v[8] = { c0, c1, c2, c3, c4, c5, c6, c7 };
+                        uint col_x = x0_sb + lx;
+                        [unroll] for (uint ly = 0u; ly < 8u; ly++) {
+                            uint idx = (y0_sb + ly) * width + col_x;
+                            uint pw = (pl == 0u) ? (is_inter8 ? g_pred_yuvd[idx] : 0x00808080u) : g_cur_yuvd[idx];
+                            int pv = (int)((pw >> sh) & 0xFFu);
+                            uint nv = (uint)clamp(pv + col_v[ly], 0, 255);
+                            uint out_w = (pw & clear_m) | (nv << sh);
+                            if (pl == 0u) out_w = (out_w & 0x00FFFFFFu) | (delta_min << 24);
+                            g_cur_yuvd[idx] = out_w;
+                        }
                     }
                 } else if (pl == 0u) {
-                    [unroll] for (uint j = 0u; j < 16u; j++) {
-                        uint lx = qx0 + (j & 3u);
-                        uint ly = qy0 + (j >> 2);
-                        uint idx = (y0_sb + ly) * width + x0_sb + lx;
-                        uint pw = is_inter8 ? g_pred_yuvd[idx] : 0x00808080u;
-                        g_cur_yuvd[idx] = (pw & 0x00FFFFFFu) | (delta_min << 24);
+                    [unroll] for (uint cc = 0u; cc < 2u; cc++) {
+                        uint col_x = x0_sb + lane * 2u + cc;
+                        [unroll] for (uint ly = 0u; ly < 8u; ly++) {
+                            uint idx = (y0_sb + ly) * width + col_x;
+                            uint pw = is_inter8 ? g_pred_yuvd[idx] : 0x00808080u;
+                            g_cur_yuvd[idx] = (pw & 0x00FFFFFFu) | (delta_min << 24);
+                        }
                     }
                 }
             }
@@ -3074,7 +3321,7 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         uint dummy;
         InterlockedMax(g_tq_scratch[TqMisc() + 3u], gs_hist[3], dummy);
     }
-    if (dtid.x < nb) {
+    if (dtid.x < nb && pass_active) {
         bool covered = ok || (in_sb && gs_it_ok8[sbid] != 0u);
         g_tflag_out[b] = covered ? 1u : 0u;
     }
@@ -3087,9 +3334,13 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
 [numthreads(1, 1, 1)]
 void CSTqFinal() {
     uint m = TqMisc();
-    uint total = max(g_tq_scratch[m + 2u], g_tq_scratch[m + 3u]);
+    bool ran_pass_b = (g_tq_scratch[m + 7u] == 1u);
+    uint out_base = ran_pass_b ? g_tq_scratch[m + 5u] : 0u;
+    uint demand_prev = ran_pass_b ? g_tq_scratch[m + 6u] : 0u;
+    uint total = out_base + max(g_tq_scratch[m + 2u], g_tq_scratch[m + 3u]);
+    uint demand = demand_prev + g_tq_scratch[m + 0u];
     g_tq_scratch[m + 2u] = total;
     g_out_counter.Store(0, total);
-    g_out_counter.Store(4, g_tq_scratch[m + 0u]);
+    g_out_counter.Store(4, demand);
     g_out_counter.Store(12, total);
 }

@@ -112,7 +112,21 @@ As an AI benchmark, `zcvid` keeps and publishes negative or nuanced results tran
   - Coherent video (`93%` match): Sequential `0.177 ms` vs Speculative `1T` `0.570 ms` vs Speculative `8T` `0.518 ms` (`13` rounds, `19,312` rollbacks, `62.7%` hit)
   - Adversarial random: Sequential `0.178 ms` vs Speculative `8T` `0.831 ms` (`12` rounds, `55,709` rollbacks, `36.8%` hit)
   - *Takeaway*: Bit-exact confluence with sequential left/top causal DP holds under arbitrary contention, but round barriers + rollback bookkeeping only pay off when per-block RDO work is much heavier than lightweight candidate scoring.
-- **Discarded after measurement**: Isotropic unweighted Red-Black harmonic Jacobi (`+8.72%` mean BD-Rate, `+94.23%` regression on UI text), 0-bit Inter harmonic residual diffusion (`+0.00` to `+0.38 dB` only), and replacing shift-only `2x`/`0.5x` Jayant ADM or HEVC 4-tap QPel taps with offline-tuned Q8 multipliers (traded higher non-zero trit rate for PSNR or `<= +0.28 dB` on sines / `+0.00 dB` on UI).
+- **Discarded after measurement**: Isotropic unweighted Red-Black harmonic Jacobi (`+8.72%` mean BD-Rate, `+94.23%` regression on UI text), 0-bit Inter harmonic residual diffusion (`+0.00` to `+0.38 dB` only), replacing shift-only `2x`/`0.5x` Jayant ADM or HEVC 4-tap QPel taps with offline-tuned Q8 multipliers (traded higher non-zero trit rate for PSNR or `<= +0.28 dB` on sines / `+0.00 dB` on UI), always-on inter `ZCRB` (`-0.35 dB` on `FPAN` and `+0.44 ms` inter cost from `52%/48%` Red/Black split), overly tight `CSSubTileMV v2` Stage-2 qpel penalties (`-1.2` to `-1.6 dB` on `FPAN`/`ZOOM`), and `8×8` MV splitting at `25 Mbps` (`32,640` MVs ≈ `5 Mbps` overhead before residual coding).
+
+### 5. Real-Time GPU HLSL Codec (`1080p @ 120 Hz`, `25 Mbps`)
+
+With direct-column `IDCT8` register-to-output writeout (eliminating `groupshared int` `gs_dec8`/`gs_dct8` SRAM round-trips and fixing `PrevShifted` qpel indexing), `CSSubTileMV v2` (Stage-1 spatial + half-pel bridge, Stage-2 `±1` qpel 8-neighbor refinement), GPU-autonomous **Cut-Only `ZCRB` (`pred = 6`)** (2-pass Red-Black 4-dir harmonic intra triggered only on cuts/keyframes, zero inter frame penalty), and tightened rate-control over-budget streak recovery, `zcstream`'s `zcvid_motion_bench` (`PACK=1 EC=1 QPEL=1 TQ=1 TQI=1 MV16=1`, `180` frames @ `25 Mbps` target) measures on NVIDIA TITAN RTX:
+
+| Scene (`1920×1080 @ 120 Hz`) | Avg PSNR *(min)* | Bitrate | GPU Enc / Dec *(avg)* | GPU/CPU Bit-Exact Mismatch & Fuzz |
+| :--- | :--- | :--- | :--- | :--- |
+| **`MULTI=1`** *(pan BG + UI + HUD + sprites)* | **`48.70 dB`** *(48.18)* | `26.8 Mbps` (`27.9 kB/fr`) | `1.84 ms` / `0.15 ms` | `0` mismatch · `1,040` fuzz decodes (`0` err) |
+| **`FPAN=2.5,1.25`** *(bicubic fractional pan)* | **`40.11 dB`** *(39.15)* | `28.3 Mbps` (`29.4 kB/fr`) | `2.69 ms` / `0.17 ms` | `0` mismatch · `1,060` fuzz decodes (`0` err) |
+| **`ZOOM=2`** *(optical zoom)* | **`42.02 dB`** *(41.61)* | `29.3 Mbps` (`30.6 kB/fr`) | `2.76 ms` / `0.19 ms` | `0` mismatch · `1,060` fuzz decodes (`0` err) |
+| **`CINEMA=1`** *(hard cuts + fade + zoom)* | **`43.15 dB`** *(38.69)* | `26.3 Mbps` (`27.4 kB/fr`) | `2.20 ms` / `0.17 ms` | `0` mismatch · `1,360` fuzz decodes (`0` err) · **`f60` cut `-15.4%` B** |
+
+> [!NOTE]
+> The reference `NVENC` baseline in the same harness (`NVENC=1`) measures `30.26 dB` (`MULTI`), `31.40 dB` (`FPAN`), `31.57 dB` (`ZOOM`), and `29.60 dB` (`CINEMA`, min `27.22`) at `20.9–24.5 Mbps` (`2.46–3.12 ms` enc); it traverses an MFT/Video Processor NV12 4:2:0 BT.601 path whereas `zcvid` stays full-chroma closed-loop YCbCr 4:4:4.
 
 ---
 

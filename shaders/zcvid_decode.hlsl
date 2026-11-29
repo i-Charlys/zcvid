@@ -187,8 +187,11 @@ uint FetchRefQ(uint px, uint py, int2 mvq) {
 uint PrevShifted(uint idx) {
     uint py = idx / width;
     uint px = idx - py * width;
-    int2 mv = g_tile_mvs[(py >> 5) * tiles_x + (px >> 5)];
-    return FetchRefQ(px, py, (mv_qpel != 0u) ? mv : mv * 4);
+    uint mv_idx = ((mv_qpel & 2u) != 0u)
+        ? (((py >> 4) * ((width + 15u) >> 4)) + (px >> 4))
+        : (((py >> 5) * tiles_x) + (px >> 5));
+    int2 mv = g_tile_mvs[mv_idx];
+    return FetchRefQ(px, py, ((mv_qpel & 1u) != 0u) ? mv : mv * 4);
 }
 
 int StepOf(uint ref_w) {
@@ -371,7 +374,7 @@ void CSApply(uint3 dtid : SV_DispatchThreadID) {
             uint bw = (width + 3u) >> 2;
             uint bh = (height + 3u) >> 2;
             uint nblocks = bw * bh;
-            if (b >= nblocks || qp > 51u || pred > 5u) return;
+            if (b >= nblocks || qp > 51u || pred > 6u) return;
             int level = (int)(w1 << 16) >> 16;
             if (pred >= 4u) {
                 if (level < -2047 || level > 2047) return;
@@ -544,15 +547,13 @@ int TqSample8x8(int c[16], uint lx, uint ly) {
 // (missing ones are 0), then its coefficients and flag are cleared so the
 // buffers are all-zero again for the next frame.
 // =========================================================================
-groupshared int gs_dec8[2048]; // 32 slots x 64 ints (collision-free for even bx,by)
-
 [numthreads(64, 1, 1)]
 void CSITrans(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     uint bw = (width + 3u) >> 2;
     uint bh = (height + 3u) >> 2;
     uint b = dtid.x;
     uint mode = (b < bw * bh) ? g_tflag[b] : 0u;
-    if (mode == 0u) return;
+    if (mode == 0u || mode == 7u) return;
     g_tflag[b] = 0u;
     uint bx0 = b % bw;
     uint by0 = b / bw;
@@ -618,7 +619,7 @@ void CSITrans(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         if (!valid_sb) return;
         bool inside8 = (x0 + 8u <= width) && (y0 + 8u <= height);
         uint bq[4] = { b, b + 1u, b + bw, b + bw + 1u };
-        uint s8 = (gtid.x >> 1) * 64u;
+        int d8[64];
 
         [loop] for (uint pl = 0u; pl < 3u; pl++) {
             uint csbf = 0u;
@@ -631,7 +632,7 @@ void CSITrans(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
                     int cv = (int)g_coef[base_pid + k];
                     g_coef[base_pid + k] = 0u;
                     uint r = TQ_ZZ[k];
-                    gs_dec8[s8 + (v0 + (r >> 2)) * 8u + (u0 + (r & 3u))] = cv;
+                    d8[(v0 + (r >> 2)) * 8u + (u0 + (r & 3u))] = cv;
                     nz_or |= cv;
                 }
                 if (nz_or != 0) csbf |= (1u << q);
@@ -656,36 +657,154 @@ void CSITrans(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
             // 12-mul Negacyclic-Karatsuba + Gauss 2D IDCT8 (with exact zero-row skip).
             uint v_end = ((csbf & 12u) != 0u) ? 8u : 4u;
             [loop] for (uint v = 0u; v < v_end; v++) {
-                uint rb = s8 + v * 8u;
-                int c0 = gs_dec8[rb + 0u], c1 = gs_dec8[rb + 1u], c2 = gs_dec8[rb + 2u], c3 = gs_dec8[rb + 3u];
-                int c4 = gs_dec8[rb + 4u], c5 = gs_dec8[rb + 5u], c6 = gs_dec8[rb + 6u], c7 = gs_dec8[rb + 7u];
+                uint rb = v * 8u;
+                int c0 = d8[rb + 0u], c1 = d8[rb + 1u], c2 = d8[rb + 2u], c3 = d8[rb + 3u];
+                int c4 = d8[rb + 4u], c5 = d8[rb + 5u], c6 = d8[rb + 6u], c7 = d8[rb + 7u];
                 if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) != 0) {
                     Dct8Inv1D(c0, c1, c2, c3, c4, c5, c6, c7, 64, 7);
-                    gs_dec8[rb + 0u] = c0; gs_dec8[rb + 1u] = c1; gs_dec8[rb + 2u] = c2; gs_dec8[rb + 3u] = c3;
-                    gs_dec8[rb + 4u] = c4; gs_dec8[rb + 5u] = c5; gs_dec8[rb + 6u] = c6; gs_dec8[rb + 7u] = c7;
+                    d8[rb + 0u] = c0; d8[rb + 1u] = c1; d8[rb + 2u] = c2; d8[rb + 3u] = c3;
+                    d8[rb + 4u] = c4; d8[rb + 5u] = c5; d8[rb + 6u] = c6; d8[rb + 7u] = c7;
                 }
             }
             [loop] for (uint x = 0u; x < 8u; x++) {
-                uint cb = s8 + x;
-                int c0 = gs_dec8[cb + 0u],  c1 = gs_dec8[cb + 8u],  c2 = gs_dec8[cb + 16u], c3 = gs_dec8[cb + 24u];
-                int c4 = gs_dec8[cb + 32u], c5 = gs_dec8[cb + 40u], c6 = gs_dec8[cb + 48u], c7 = gs_dec8[cb + 56u];
+                uint cb = x;
+                int c0 = d8[cb + 0u],  c1 = d8[cb + 8u],  c2 = d8[cb + 16u], c3 = d8[cb + 24u];
+                int c4 = d8[cb + 32u], c5 = d8[cb + 40u], c6 = d8[cb + 48u], c7 = d8[cb + 56u];
                 Dct8Inv1D(c0, c1, c2, c3, c4, c5, c6, c7, 2048, 12);
-                gs_dec8[cb + 0u]  = c0; gs_dec8[cb + 8u]  = c1; gs_dec8[cb + 16u] = c2; gs_dec8[cb + 24u] = c3;
-                gs_dec8[cb + 32u] = c4; gs_dec8[cb + 40u] = c5; gs_dec8[cb + 48u] = c6; gs_dec8[cb + 56u] = c7;
-            }
-
-            [loop] for (uint ly = 0u; ly < 8u; ly++) {
-                uint row_off = (y0 + ly) * width + x0;
-                uint gs_row = s8 + ly * 8u;
-                [unroll] for (uint lx = 0u; lx < 8u; lx++) {
-                    uint idx = row_off + lx;
+                int col_v[8] = { c0, c1, c2, c3, c4, c5, c6, c7 };
+                uint col_x = x0 + x;
+                [unroll] for (uint ly = 0u; ly < 8u; ly++) {
+                    uint idx = (y0 + ly) * width + col_x;
                     uint pw = (pl == 0u && !is_inter) ? 0x00808080u : g_cur_yuvd[idx];
                     int pv = (int)((pw >> sh) & 0xFFu);
-                    uint nv = (uint)clamp(pv + gs_dec8[gs_row + lx], 0, 255);
+                    uint nv = (uint)clamp(pv + col_v[ly], 0, 255);
                     uint out_w = (pw & clear_m) | (nv << sh);
                     if (pl == 0u) out_w = (out_w & 0x00FFFFFFu) | (delta_min << 24);
                     g_cur_yuvd[idx] = out_w;
                 }
+            }
+        }
+    }
+}
+
+int HarmPred8Pixel(int tv, int bv, int lv, int rv, uint lx, uint ly) {
+    int dh = abs(lv - rv) + 2;
+    int wv = dh * dh;
+    int dv = abs(tv - bv) + 2;
+    int wh = dv * dv;
+    int pv = (int)(7u - ly) * tv + (int)(ly + 1u) * bv;
+    int ph = (int)(7u - lx) * lv + (int)(lx + 1u) * rv;
+    int den = 8 * (wv + wh);
+    int val = (pv * wv + ph * wh + (den >> 1)) / den;
+    return clamp(val, 0, 255);
+}
+
+// =========================================================================
+// Pass 2c: ZCRB Pass B 4-Dir Edge-Weighted Harmonic Intra (mode == 7)
+// Runs after CSITrans so all Red neighbors in g_cur_yuvd are finalized.
+// =========================================================================
+[numthreads(64, 1, 1)]
+void CSITransHarm(uint3 dtid : SV_DispatchThreadID) {
+    uint bw = (width + 3u) >> 2;
+    uint bh = (height + 3u) >> 2;
+    uint b = dtid.x;
+    uint mode = (b < bw * bh) ? g_tflag[b] : 0u;
+    if (mode != 7u) return;
+    g_tflag[b] = 0u;
+    uint bx0 = b % bw;
+    uint by0 = b / bw;
+    bool valid_sb = ((bx0 & 1u) == 0u) && ((by0 & 1u) == 0u) && (bx0 + 1u < bw) && (by0 + 1u < bh);
+    if (!valid_sb) return;
+    uint x0 = bx0 * 4u;
+    uint y0 = by0 * 4u;
+    bool inside8 = (x0 + 8u <= width) && (y0 + 8u <= height);
+    uint bq[4] = { b, b + 1u, b + bw, b + bw + 1u };
+    int d8[64];
+
+    bool has_T = (y0 > 0u);
+    bool has_B = (y0 + 8u < height);
+    bool has_L = (x0 > 0u);
+    bool has_R = (x0 + 8u < width);
+
+    [loop] for (uint pl = 0u; pl < 3u; pl++) {
+        uint csbf = 0u;
+        [loop] for (uint q = 0u; q < 4u; q++) {
+            uint u0 = (q & 1u) * 4u;
+            uint v0 = (q >> 1) * 4u;
+            uint base_pid = bq[q] * 48u + pl * 16u;
+            int nz_or = 0;
+            [unroll] for (uint k = 0u; k < 16u; k++) {
+                int cv = (int)g_coef[base_pid + k];
+                g_coef[base_pid + k] = 0u;
+                uint r = TQ_ZZ[k];
+                d8[(v0 + (r >> 2)) * 8u + (u0 + (r & 3u))] = cv;
+                nz_or |= cv;
+            }
+            if (nz_or != 0) csbf |= (1u << q);
+        }
+        if (!inside8) continue;
+
+        uint sh = pl * 8u;
+        uint clear_m = ~(0xFFu << sh);
+        int T[8], B[8], L[8], R[8];
+        [unroll] for (uint i = 0u; i < 8u; i++) {
+            uint tw = has_T ? g_cur_yuvd[(y0 - 1u) * width + (x0 + i)]
+                            : (has_B ? g_cur_yuvd[(y0 + 8u) * width + (x0 + i)] : 0x00808080u);
+            uint bw_p = has_B ? g_cur_yuvd[(y0 + 8u) * width + (x0 + i)]
+                              : (has_T ? g_cur_yuvd[(y0 - 1u) * width + (x0 + i)] : 0x00808080u);
+            uint lw = has_L ? g_cur_yuvd[(y0 + i) * width + (x0 - 1u)]
+                            : (has_R ? g_cur_yuvd[(y0 + i) * width + (x0 + 8u)] : 0x00808080u);
+            uint rw = has_R ? g_cur_yuvd[(y0 + i) * width + (x0 + 8u)]
+                            : (has_L ? g_cur_yuvd[(y0 + i) * width + (x0 - 1u)] : 0x00808080u);
+            T[i] = (int)((tw >> sh) & 0xFFu);
+            B[i] = (int)((bw_p >> sh) & 0xFFu);
+            L[i] = (int)((lw >> sh) & 0xFFu);
+            R[i] = (int)((rw >> sh) & 0xFFu);
+        }
+
+        if (csbf == 0u) {
+            [loop] for (uint ly0 = 0u; ly0 < 8u; ly0++) {
+                uint row_off = (y0 + ly0) * width + x0;
+                int lv = L[ly0], rv = R[ly0];
+                [unroll] for (uint lx0 = 0u; lx0 < 8u; lx0++) {
+                    uint idx = row_off + lx0;
+                    uint pv = (uint)HarmPred8Pixel(T[lx0], B[lx0], lv, rv, lx0, ly0);
+                    uint pw = (pl == 0u) ? 0x00808080u : g_cur_yuvd[idx];
+                    uint out_w = (pw & clear_m) | (pv << sh);
+                    if (pl == 0u) out_w = (out_w & 0x00FFFFFFu) | (delta_min << 24);
+                    g_cur_yuvd[idx] = out_w;
+                }
+            }
+            continue;
+        }
+
+        uint v_end = ((csbf & 12u) != 0u) ? 8u : 4u;
+        [loop] for (uint v = 0u; v < v_end; v++) {
+            uint rb = v * 8u;
+            int c0 = d8[rb + 0u], c1 = d8[rb + 1u], c2 = d8[rb + 2u], c3 = d8[rb + 3u];
+            int c4 = d8[rb + 4u], c5 = d8[rb + 5u], c6 = d8[rb + 6u], c7 = d8[rb + 7u];
+            if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) != 0) {
+                Dct8Inv1D(c0, c1, c2, c3, c4, c5, c6, c7, 64, 7);
+                d8[rb + 0u] = c0; d8[rb + 1u] = c1; d8[rb + 2u] = c2; d8[rb + 3u] = c3;
+                d8[rb + 4u] = c4; d8[rb + 5u] = c5; d8[rb + 6u] = c6; d8[rb + 7u] = c7;
+            }
+        }
+        [loop] for (uint x = 0u; x < 8u; x++) {
+            uint cb = x;
+            int c0 = d8[cb + 0u],  c1 = d8[cb + 8u],  c2 = d8[cb + 16u], c3 = d8[cb + 24u];
+            int c4 = d8[cb + 32u], c5 = d8[cb + 40u], c6 = d8[cb + 48u], c7 = d8[cb + 56u];
+            Dct8Inv1D(c0, c1, c2, c3, c4, c5, c6, c7, 2048, 12);
+            int col_v[8] = { c0, c1, c2, c3, c4, c5, c6, c7 };
+            uint col_x = x0 + x;
+            int tv = T[x], bv = B[x];
+            [unroll] for (uint ly = 0u; ly < 8u; ly++) {
+                uint idx = (y0 + ly) * width + col_x;
+                int pv = HarmPred8Pixel(tv, bv, L[ly], R[ly], x, ly);
+                uint nv = (uint)clamp(pv + col_v[ly], 0, 255);
+                uint pw = (pl == 0u) ? 0x00808080u : g_cur_yuvd[idx];
+                uint out_w = (pw & clear_m) | (nv << sh);
+                if (pl == 0u) out_w = (out_w & 0x00FFFFFFu) | (delta_min << 24);
+                g_cur_yuvd[idx] = out_w;
             }
         }
     }
