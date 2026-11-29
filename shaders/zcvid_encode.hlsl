@@ -1172,6 +1172,121 @@ void CSMvSmooth(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 }
 
 // =========================================================================
+// Pass 1t: Sub-Tile 16x16 Merge-MV + QPel Refinement (Rupture 1 + Axiome A1)
+// Dispatched with (tiles_x, tiles_y, 1), 64 threads = 4 quadrants x 16 lanes.
+// Reads smoothed 32x32 MVs from g_prev_mvs (t5), writes 16x16 MVs to
+// g_tile_mvs (u1) of stride mv16_x = (width + 15) >> 4.
+// Only splits a 16x16 quadrant away from its parent 32x32 MV when closed-loop
+// SAD drops by more than the QP-scaled RDO split penalty.
+// =========================================================================
+[numthreads(64, 1, 1)]
+void CSSubTileMV(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint tx = gid.x;
+    uint ty = gid.y;
+    if (tx >= tiles_x || ty >= tiles_y) return;
+
+    uint tidx = ty * tiles_x + tx;
+    int2 m0 = g_prev_mvs[tidx];
+    int2 mL = g_prev_mvs[ty * tiles_x + ((tx > 0u) ? tx - 1u : tx)];
+    int2 mR = g_prev_mvs[ty * tiles_x + min(tx + 1u, tiles_x - 1u)];
+    int2 mU = g_prev_mvs[((ty > 0u) ? ty - 1u : ty) * tiles_x + tx];
+    int2 mD = g_prev_mvs[min(ty + 1u, tiles_y - 1u) * tiles_x + tx];
+
+    int2 cands[10];
+    cands[0] = m0;
+    cands[1] = int2(0, 0);
+    cands[2] = mL;
+    cands[3] = mR;
+    cands[4] = mU;
+    cands[5] = mD;
+    int qstep = 1;
+    cands[6] = m0 + int2( qstep, 0);
+    cands[7] = m0 + int2(-qstep, 0);
+    cands[8] = m0 + int2(0,  qstep);
+    cands[9] = m0 + int2(0, -qstep);
+
+    uint q    = gtid.x >> 4;
+    uint lane = gtid.x & 15u;
+    uint qx   = q & 1u;
+    uint qy   = q >> 1;
+    uint mx   = tx * 2u + qx;
+    uint my   = ty * 2u + qy;
+    uint mv16_x = (width + 15u) >> 4;
+    uint mv16_y = (height + 15u) >> 4;
+    bool q_valid = (mx < mv16_x) && (my < mv16_y);
+
+    uint bx = tx * 32u + qx * 16u;
+    uint by = ty * 32u + qy * 16u;
+    uint si = lane & 3u;
+    uint sj = lane >> 2;
+    uint px0 = min(bx + 2u + si * 4u, width - 1u);
+    uint py0 = min(by + 1u + sj * 4u, height - 1u);
+    uint px1 = min(bx + si * 4u,      width - 1u);
+    uint py1 = min(by + 3u + sj * 4u, height - 1u);
+    int cy0 = LumaOf(g_src_rgba.Load(int3((int)px0, (int)py0, 0)).rgb);
+    int cy1 = LumaOf(g_src_rgba.Load(int3((int)px1, (int)py1, 0)).rgb);
+
+    // Evaluate parent 32x32 MV (slot 0)
+    int2 mq0 = MvQ(m0);
+    uint sad_lane0 = 0u;
+    if (q_valid) {
+        int r0 = (int)(FetchRefQ(px0, py0, mq0) & 0xFFu);
+        int r1 = (int)(FetchRefQ(px1, py1, mq0) & 0xFFu);
+        sad_lane0 = (uint)(abs(cy0 - r0) + abs(cy1 - r1));
+    }
+    gs_sad_red[gtid.x] = sad_lane0;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 8u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 8u];
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 4u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 4u];
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 2u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 2u];
+    GroupMemoryBarrierWithGroupSync();
+
+    uint sad_self = gs_sad_red[(q << 4)] + gs_sad_red[(q << 4) + 1u];
+    uint best_score = sad_self;
+    int2 best_mv = m0;
+
+    [loop] for (uint k = 1u; k < 10u; k++) {
+        int2 ck = cands[k];
+        // Uniform skip across all 64 lanes when candidate duplicates m0 or exceeds bounds.
+        if (ck.x == m0.x && ck.y == m0.y) continue;
+        if (abs(ck.x) > 512 || abs(ck.y) > 512) continue;
+
+        uint s = 0u;
+        if (q_valid) {
+            int2 mq = MvQ(ck);
+            int r0 = (int)(FetchRefQ(px0, py0, mq) & 0xFFu);
+            int r1 = (int)(FetchRefQ(px1, py1, mq) & 0xFFu);
+            s = (uint)(abs(cy0 - r0) + abs(cy1 - r1));
+        }
+        gs_sad_red[gtid.x] = s;
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < 8u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 8u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < 4u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 4u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < 2u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 2u];
+        GroupMemoryBarrierWithGroupSync();
+
+        if (lane == 0u && q_valid) {
+            uint qsad = gs_sad_red[gtid.x] + gs_sad_red[gtid.x + 1u];
+            uint pen = (k <= 5u) ? (48u + tq_qp * 2u) : (40u + tq_qp * 2u);
+            uint score = qsad + pen;
+            if (score < best_score) {
+                best_score = score;
+                best_mv = ck;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (lane == 0u && q_valid) {
+        g_tile_mvs[my * mv16_x + mx] = best_mv;
+    }
+}
+
+// =========================================================================
 // Pass 1a: Single-Pass Motion-Compensated Prediction + Decay (1 thread/pixel)
 // Computes FetchRefQ + LeakyStep ONCE per pixel instead of repeating it in
 // CSIntraTCount, CSEncode, and the drop-revert loop.
@@ -1196,7 +1311,11 @@ void CSMotionPred(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint
     }
     uint gx0 = gid.x * 16u;
     uint gy0 = gid.y * 16u;
-    int2 mvq = MvQ(g_prev_mvs[(gy0 >> 5) * tiles_x + (gx0 >> 5)]);
+    uint mv16_x = (width + 15u) >> 4;
+    uint mv_idx = ((mode_flags & 512u) != 0u)
+        ? ((gy0 >> 4) * mv16_x + (gx0 >> 4))
+        : ((gy0 >> 5) * tiles_x + (gx0 >> 5));
+    int2 mvq = MvQ(g_prev_mvs[mv_idx]);
     int sxq0 = (int)gx0 * 4 - mvq.x;
     int syq0 = (int)gy0 * 4 - mvq.y;
     int ix0 = sxq0 >> 2;

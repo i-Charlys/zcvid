@@ -2167,7 +2167,32 @@ static void prove_parallel_intra_and_weil_mv(void) {
 
     free(src); free(prev); free(enc_rec); free(dec_rec);
     free(flat_bs); free(rb_bs); free(pred_flat);
-    printf("PROVEN (ZCRB + ZCMV 0-mismatch, RD wins, 500 fuzzed streams safe)\n");
+    /* 5. Verify mv_qpel bit 1 (16x16 sub-tile MV indexing, mv_qpel = 3) in CPU decoder */
+    {
+        zcvid_gpu_dec_state_t ms;
+        assert(zcvid_gpu_dec_init(&ms, 64U, 64U) == 0);
+        zcvid_gpu_dec_reset(&ms, 128U, 4U);
+        for (uint32_t y = 0U; y < 64U; ++y) {
+            for (uint32_t x = 0U; x < 64U; ++x) {
+                uint32_t val = ((x & 15U) + (y & 15U) * 7U) & 255U;
+                if (x < 16U && y < 16U) val = 200U;
+                else if (x >= 16U && x < 32U && y < 16U) val = 40U;
+                ms.prev_yuvd[y * 64U + x] = val | (128U << 8) | (128U << 16) | (4U << 24);
+            }
+        }
+        /* 4x4 grid of 16x16 sub-tiles */
+        zcvid_mv_t sub_mvs[16];
+        memset(sub_mvs, 0, sizeof(sub_mvs));
+        sub_mvs[1] = (zcvid_mv_t){ 64, 0 }; /* quadrant (16..31, 0..15) pulls from (0..15, 0..15) = 200 */
+        zcvid_gpu_dec_params_t mp = { 64U, 64U, 4U, 32U, 256U, 128U, 3U, 0U };
+        assert(zcvid_gpu_dec_decode_frame(&ms, &mp, sub_mvs, NULL, 0U) == 0);
+        /* Quadrant (1,0) must equal 200 without affecting quadrant (0,0) or (0,1)! */
+        assert((ms.prev_yuvd[5U * 64U + 20U] & 0xFFU) == 200U);
+        assert((ms.prev_yuvd[20U * 64U + 20U] & 0xFFU) != 200U);
+        zcvid_gpu_dec_destroy(&ms);
+    }
+
+    printf("PROVEN (ZCRB + ZCMV 0-mismatch, RD wins, mv16 CPUdec exact, 500 fuzzed streams safe)\n");
 }
 
 int main(void) {

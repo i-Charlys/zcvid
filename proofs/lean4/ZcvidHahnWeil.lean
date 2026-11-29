@@ -305,7 +305,160 @@ theorem popcount_full_iff : ∀ (n : Nat) (c : Fin n → Bool),
           have hmc := ih.2.mpr hall_pre
           simp [hmc]
 
--- Standard-axiom audit (only propext / Quot.sound expected)
+-- ============================================================================
+-- 5. Corollaire C.1: Butterfly Cancellation at Exact Closure (K_e (B_e u) = K_e u)
+-- ============================================================================
+
+def shiftEta : CausalScalar → CausalScalar
+  | .zero => .zero
+  | .live v e a => .live v (e + 1) a
+
+theorem pareto_butterfly_cancels_at_closure (u0 u1 : CausalScalar) :
+    addCausal u0 (addCausal u1 (shiftEta u0)) = addCausal u0 u1 := by
+  have h0 : addCausal u0 (shiftEta u0) = u0 := by
+    cases u0 with
+    | zero => rfl
+    | live v e a =>
+      simp only [shiftEta, addCausal, addLive]
+      have h1 : ¬(v < v) := Nat.lt_irrefl v
+      have h2 : e < e + 1 := Nat.lt_succ_self e
+      simp [h1, h2]
+  rw [addCausal_comm u1 (shiftEta u0), ← addCausal_assoc, h0]
+
+-- ============================================================================
+-- 6. Théorème CR & MC: CvRDT Join-Semilattice on (val, eta) & Zero Misranking
+-- ============================================================================
+
+inductive DecisionKey where
+  | dead : DecisionKey
+  | alive (val eta : Nat) : DecisionKey
+  deriving DecidableEq, Repr
+
+def joinDec : DecisionKey → DecisionKey → DecisionKey
+  | .dead, b => b
+  | a, .dead => a
+  | .alive va ea, .alive vb eb =>
+    if vb < va then .alive va ea
+    else if va < vb then .alive vb eb
+    else if ea < eb then .alive va ea
+    else .alive vb eb
+
+def mulDec : DecisionKey → DecisionKey → DecisionKey
+  | .dead, _ => .dead
+  | _, .dead => .dead
+  | .alive va ea, .alive vb eb => .alive (va + vb) (ea + eb)
+
+def projDec : CausalScalar → DecisionKey
+  | .zero => .dead
+  | .live v e _ => .alive v e
+
+theorem joinDec_idem (a : DecisionKey) : joinDec a a = a := by
+  cases a with
+  | dead => rfl
+  | alive v e => simp [joinDec, Nat.lt_irrefl]
+
+theorem joinDec_comm (a b : DecisionKey) : joinDec a b = joinDec b a := by
+  cases a with
+  | dead => cases b <;> rfl
+  | alive va ea =>
+    cases b with
+    | dead => rfl
+    | alive vb eb =>
+      simp only [joinDec]
+      by_cases h1 : vb < va
+      · have h2 : ¬(va < vb) := by omega
+        simp [h1, h2]
+      · by_cases h2 : va < vb
+        · simp [h1, h2]
+        · have hv : va = vb := by omega
+          subst hv
+          by_cases e1 : ea < eb
+          · have e2 : ¬(eb < ea) := by omega
+            simp [h1, e1, e2]
+          · by_cases e2 : eb < ea
+            · simp [h1, e1, e2]
+            · have he : ea = eb := by omega
+              subst he
+              simp [h1, e1]
+
+theorem projDec_addCausal (a b : CausalScalar) :
+    projDec (addCausal a b) = joinDec (projDec a) (projDec b) := by
+  cases a with
+  | zero => cases b <;> rfl
+  | live va ea aa =>
+    cases b with
+    | zero => rfl
+    | live vb eb ab =>
+      simp only [addCausal, addLive, projDec, joinDec]
+      by_cases h1 : vb < va
+      · simp [h1]
+      · by_cases h2 : va < vb
+        · simp [h1, h2]
+        · by_cases e1 : ea < eb
+          · simp [h1, h2, e1]
+          · by_cases e2 : eb < ea
+            · simp [h1, h2, e1, e2]
+            · have hv : va = vb := by omega
+              have he : ea = eb := by omega
+              subst hv; subst he
+              simp [h1, e1]
+
+theorem projDec_mulCausal (a b : CausalScalar) :
+    projDec (mulCausal a b) = mulDec (projDec a) (projDec b) := by
+  cases a <;> cases b <;> rfl
+
+theorem joinDec_assoc (a b c : DecisionKey) :
+    joinDec (joinDec a b) c = joinDec a (joinDec b c) := by
+  let wa : CausalScalar := match a with | .dead => .zero | .alive v e => .live v e 0
+  let wb : CausalScalar := match b with | .dead => .zero | .alive v e => .live v e 0
+  let wc : CausalScalar := match c with | .dead => .zero | .alive v e => .live v e 0
+  have ha : projDec wa = a := by cases a <;> rfl
+  have hb : projDec wb = b := by cases b <;> rfl
+  have hc : projDec wc = c := by cases c <;> rfl
+  rw [← ha, ← hb, ← hc, ← projDec_addCausal, ← projDec_addCausal,
+      addCausal_assoc, projDec_addCausal, projDec_addCausal]
+
+-- ============================================================================
+-- 7. Axiome A1: Graded Nilpotence Budget Algebra (theta^{K+1} = 0)
+-- ============================================================================
+
+def mulBudget (K : Nat) : Option Nat → Option Nat → Option Nat
+  | some a, some b => if a + b ≤ K then some (a + b) else none
+  | _, _ => none
+
+theorem mulBudget_comm (K : Nat) (x y : Option Nat) :
+    mulBudget K x y = mulBudget K y x := by
+  cases x with
+  | none => cases y <;> rfl
+  | some a =>
+    cases y with
+    | none => rfl
+    | some b => simp [mulBudget, Nat.add_comm]
+
+theorem mulBudget_assoc (K : Nat) (x y z : Option Nat) :
+    mulBudget K (mulBudget K x y) z = mulBudget K x (mulBudget K y z) := by
+  cases x with
+  | none => rfl
+  | some a =>
+    cases y with
+    | none => rfl
+    | some b =>
+      cases z with
+      | none => simp [mulBudget]
+      | some c =>
+        simp only [mulBudget]
+        by_cases h1 : a + b ≤ K <;> by_cases h2 : b + c ≤ K <;>
+        by_cases h3 : a + b + c ≤ K
+        all_goals simp_all [Nat.add_assoc]
+        all_goals try omega
+
+theorem mulBudget_annihilates (K a b : Nat) (h : K < a + b) :
+    mulBudget K (some a) (some b) = none := by
+  simp only [mulBudget]
+  have hle : ¬(a + b ≤ K) := by omega
+  simp [hle]
+
+-- Standard-axiom audit (only propext / Quot.sound / Classical.choice expected)
 #print axioms addCausal_comm
 #print axioms addCausal_assoc
 #print axioms mulCausal_left_distrib
@@ -313,5 +466,14 @@ theorem popcount_full_iff : ∀ (n : Nat) (c : Fin n → Bool),
 #print axioms hahn_cantor_strict_mono
 #print axioms weil_disjoint_cover_card
 #print axioms popcount_full_iff
+#print axioms pareto_butterfly_cancels_at_closure
+#print axioms joinDec_idem
+#print axioms joinDec_comm
+#print axioms joinDec_assoc
+#print axioms projDec_addCausal
+#print axioms projDec_mulCausal
+#print axioms mulBudget_comm
+#print axioms mulBudget_assoc
+#print axioms mulBudget_annihilates
 
 end ZcvidHahnWeil

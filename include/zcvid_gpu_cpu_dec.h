@@ -275,9 +275,14 @@ static inline uint32_t zcvid_dec_prev_shifted(const zcvid_gpu_dec_state_t *st,
   uint32_t px = idx - py * st->width;
   zcvid_mv_t mv = {0, 0};
   if (tile_mvs) {
-    mv = tile_mvs[(py >> 5) * tiles_x + (px >> 5)];
+    if ((p->mv_qpel & 2u) != 0u) {
+      uint32_t mv16_x = (st->width + 15u) >> 4;
+      mv = tile_mvs[(py >> 4) * mv16_x + (px >> 4)];
+    } else {
+      mv = tile_mvs[(py >> 5) * tiles_x + (px >> 5)];
+    }
   }
-  if (!p->mv_qpel) {
+  if ((p->mv_qpel & 1u) == 0u) {
     mv.x *= 4;
     mv.y *= 4;
   }

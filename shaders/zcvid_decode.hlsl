@@ -211,8 +211,12 @@ groupshared int  gs_mc_h2[304];  // 19x16 unrounded horizontal 4-tap Cr
 void CSMotionDecay(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint gx0 = gid.x * 16u;
     uint gy0 = gid.y * 16u;
-    int2 mv = g_tile_mvs[(gy0 >> 5) * tiles_x + (gx0 >> 5)];
-    int2 mvq = (mv_qpel != 0u) ? mv : mv * 4;
+    uint mv16_x = (width + 15u) >> 4;
+    uint mv_idx = ((mv_qpel & 2u) != 0u)
+        ? ((gy0 >> 4) * mv16_x + (gx0 >> 4))
+        : ((gy0 >> 5) * tiles_x + (gx0 >> 5));
+    int2 mv = g_tile_mvs[mv_idx];
+    int2 mvq = ((mv_qpel & 1u) != 0u) ? mv : mv * 4;
     int sxq0 = (int)gx0 * 4 - mvq.x;
     int syq0 = (int)gy0 * 4 - mvq.y;
     int ix0 = sxq0 >> 2;
