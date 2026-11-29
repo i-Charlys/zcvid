@@ -22,6 +22,7 @@
 #include "zcvid_latent_hybrid.h"
 #include "zcvid_galois_dct8.h"
 #include "zcvid_tropical_simplicial.h"
+#include "zcvid_parallel_intra_mv.h"
 
 typedef struct {
     uint8_t (*pkts)[1400];
@@ -2049,6 +2050,126 @@ static void prove_tropical_simplicial_speculative(void) {
     printf("PROVEN (Linear+Tropical assoc, Gibbs F=E-tH exact, d1(d0)=0, 200/200 1T/4T rollback == Seq)\n");
 }
 
+/*
+ * Proof 23: Parallel 2-Pass Red-Black Harmonic Intra (ZCRB) & Sub-32x32 Merge-MV
+ * Partitioning (ZCMV: Quadtree + Weil 16-State Non-Quadtree).
+ */
+static void prove_parallel_intra_and_weil_mv(void) {
+    printf("[PROOF 23] Parallel ZCRB Intra + Weil-16 / Quadtree ZCMV Inter (0-mismatch & Fuzz)... ");
+    const uint32_t W = 128U, H = 96U;
+    const size_t npix = (size_t)W * (size_t)H;
+    const size_t bs_cap = npix * 4U + 4096U;
+    uint8_t *src = (uint8_t *)malloc(npix);
+    uint8_t *prev = (uint8_t *)malloc(npix);
+    uint8_t *enc_rec = (uint8_t *)malloc(npix);
+    uint8_t *dec_rec = (uint8_t *)malloc(npix);
+    uint8_t *flat_bs = (uint8_t *)malloc(bs_cap);
+    uint8_t *rb_bs = (uint8_t *)malloc(bs_cap);
+    uint8_t *pred_flat = (uint8_t *)malloc(npix);
+    assert(src && prev && enc_rec && dec_rec && flat_bs && rb_bs && pred_flat);
+    memset(pred_flat, 128, npix);
+
+    /* 1. Smooth gradient & UI patterns: ZCRB bit-exact parity + bitrate gain without checker loss */
+    static const uint32_t test_qps[5] = { 0U, 18U, 24U, 36U, 51U };
+    for (int pat = 0; pat < 3; ++pat) {
+        for (uint32_t y = 0U; y < H; ++y) {
+            for (uint32_t x = 0U; x < W; ++x) {
+                int v = 128;
+                if (pat == 0) {
+                    /* Smooth gradient */
+                    v = (int)(30 + (x * 160U) / W + (y * 40U) / H);
+                } else if (pat == 1) {
+                    /* Checkerboard adversarial */
+                    v = (((x / 3U) + (y / 3U)) & 1U) ? 210 : 46;
+                } else {
+                    /* UI box + borders */
+                    v = 240;
+                    if (y < 16U || x < 24U) v = 48;
+                    else if (x >= 40U && x < 104U && y >= 24U && y < 72U) v = (y < 36U) ? 68 : 248;
+                }
+                src[y * W + x] = (uint8_t)v;
+            }
+        }
+        for (int qi = 0; qi < 5; ++qi) {
+            uint32_t harm_used = 0U;
+            size_t rlen = zcvid_pim_encode_intra_rb(src, W, H, test_qps[qi], rb_bs, bs_cap, enc_rec, &harm_used);
+            assert(rlen >= 13U);
+            assert(zcvid_pim_decode_intra_rb(rb_bs, rlen, W, H, dec_rec) == 0);
+            assert(memcmp(enc_rec, dec_rec, npix) == 0);
+
+            if (test_qps[qi] == 24U) {
+                size_t flen = zcvid_lh_encode_frame(ZCVID_LH_HYBRID_ESR, src, pred_flat, W, H, 24U, false,
+                                                    flat_bs, bs_cap, NULL, NULL);
+                assert(flen > 12U);
+                if (pat == 0) {
+                    /* Smooth gradient must save substantial bytes and use harmonic prediction */
+                    assert(harm_used > 0U && rlen < flen);
+                } else if (pat == 1) {
+                    /* Adaptive 1-bit RDO gate must prevent checkerboard regression */
+                    assert(rlen <= (flen * 102U) / 100U + 16U);
+                }
+            }
+        }
+    }
+
+    /* 2. Sub-32x32 MV partitioning (TILE32 vs QUADTREE vs WEIL16): 0-mismatch & strict gain */
+    for (int t = 0; t < 2; ++t) {
+        uint8_t *out = (t == 0) ? prev : src;
+        double dx = (t == 0) ? 0.0 : 9.5;
+        double dy = (t == 0) ? 0.0 : 4.25;
+        for (uint32_t y = 0U; y < H; ++y) {
+            for (uint32_t x = 0U; x < W; ++x) {
+                double bg = 128.0 + 36.0 * sin(x * 0.09) * cos(y * 0.08);
+                double px = (double)x - dx - 24.0;
+                double py = (double)y - dy - 24.0;
+                double val = bg;
+                if (px >= 0.0 && px < 48.0 && py >= 0.0 && py < 48.0) {
+                    val = 180.0 + 48.0 * cos(px * 0.35 + py * 0.25);
+                }
+                out[y * W + x] = (uint8_t)zcvid_dec_clamp_i32((int32_t)llround(val), 0, 255);
+            }
+        }
+    }
+
+    size_t mv_len[3] = {0}, tot_len[3] = {0};
+    for (int mm = 0; mm < 3; ++mm) {
+        tot_len[mm] = zcvid_pim_encode_inter_mv((zcvid_pim_mv_mode_t)mm, src, prev, W, H, 24U,
+                                                rb_bs, bs_cap, NULL, enc_rec, &mv_len[mm]);
+        assert(tot_len[mm] >= 32U);
+        assert(zcvid_pim_decode_inter_mv(rb_bs, tot_len[mm], prev, W, H, dec_rec) == 0);
+        assert(memcmp(enc_rec, dec_rec, npix) == 0);
+    }
+    assert(tot_len[ZCVID_PIM_MV_QUADTREE] < tot_len[ZCVID_PIM_MV_TILE32]);
+    assert(tot_len[ZCVID_PIM_MV_WEIL16]   < tot_len[ZCVID_PIM_MV_TILE32]);
+
+    /* 3. Verify invalid parameter rejection & untrusted-input fuzzing (500 mutated streams) */
+    assert(zcvid_pim_encode_intra_rb(src, W, H, 52U, rb_bs, bs_cap, NULL, NULL) == 0U);
+    assert(zcvid_pim_encode_inter_mv(ZCVID_PIM_MV_WEIL16, src, prev, 40U, 32U, 24U, rb_bs, bs_cap, NULL, NULL, NULL) == 0U);
+    assert(zcvid_pim_decode_intra_rb(rb_bs, 10U, W, H, dec_rec) != 0);
+    assert(zcvid_pim_decode_inter_mv(rb_bs, 10U, prev, W, H, dec_rec) != 0);
+
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    uint8_t fuzz[256];
+    for (int t = 0; t < 500; ++t) {
+        for (size_t i = 0; i < sizeof(fuzz); ++i) {
+            rng = rng * 6364136223846793005ULL + 1ULL;
+            fuzz[i] = (uint8_t)(rng >> 56);
+        }
+        fuzz[0] = 'Z'; fuzz[1] = 'C'; fuzz[2] = 'R'; fuzz[3] = 'B';
+        fuzz[4] = (uint8_t)W; fuzz[5] = 0; fuzz[6] = (uint8_t)H; fuzz[7] = 0;
+        fuzz[8] = 24U; fuzz[9] = 1U;
+        (void)zcvid_pim_decode_intra_rb(fuzz, sizeof(fuzz), W, H, dec_rec);
+
+        fuzz[0] = 'Z'; fuzz[1] = 'C'; fuzz[2] = 'M'; fuzz[3] = 'V';
+        fuzz[8] = 24U; fuzz[9] = (uint8_t)(t % 3);
+        (void)zcvid_pim_decode_inter_mv(fuzz, sizeof(fuzz), prev, W, H, dec_rec);
+    }
+
+    free(src); free(prev); free(enc_rec); free(dec_rec);
+    free(flat_bs); free(rb_bs); free(pred_flat);
+    printf("PROVEN (ZCRB + ZCMV 0-mismatch, RD wins, 500 fuzzed streams safe)\n");
+}
+
 int main(void) {
     printf("=== zcrudp Zcvid Formal & Exhaustive Proof Suite ===\n\n");
     prove_quant_strict_descent();
@@ -2073,6 +2194,7 @@ int main(void) {
     prove_live_dct8_wire_cpu_decoder();
     prove_galois_2d_116mul_and_duality();
     prove_tropical_simplicial_speculative();
+    prove_parallel_intra_and_weil_mv();
     printf("\n=== ALL PROOFS VERIFIED ===\n");
     return 0;
 }

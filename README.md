@@ -40,13 +40,14 @@ Header-only C11, zero dynamic allocation on the core hot paths, bit-exact AVX2 a
 | `include/zcvid_zcrudp_bridge.h` | Routes packets to a reliable (`INTRA*`, `TILE_MV*`) or unreliable (`DELTA*`) channel |
 | `include/zcvid_latent_hybrid.h` | Exact 12-mul 1D HEVC-style DCT8/IDCT8 (scalar + AVX2), sparse LL 4×4 CSBF & deg-2 Poly 3×3 fast decoders, `HYBRID_ESR` multi-threaded hybrid codec |
 | `include/zcvid_gpu_cpu_dec.h` | Portable CPU decoder compatible with GPU/CPU hybrid streams |
+| `include/zcvid_parallel_intra_mv.h` | Wavefront-free 2-pass Red-Black 4-Dir Harmonic Intra (`ZCRB`) with adaptive 1-bit RDO gate + sub-32×32 Merge-MV partitioning (`ZCMV`: Quadtree & Weil 16-state non-quadtree) |
 | `include/zcvid_galois_dct8.h` | *Research*: Exact 116-mul 2D non-separable Galois-subfield DCT8/IDCT8 over $\mathbb{Q}(\cos(\pi/16))$ via CRT lifting (scalar + AVX2) |
 | `include/zcvid_tropical_simplicial.h` | *Research*: Unified Linear/Tropical/Free-Energy semiring, differentiable greedy Gibbs free-energy solver, 2D simplicial complex ($d_1 \circ d_0 = 0$), speculative parallel RDO with local-dependency selective rollback |
 | `shaders/zcvid_encode.hlsl`, `shaders/zcvid_decode.hlsl` | D3D11 compute (`cs_5_0`) YCbCr encoder and decoder used by [`zcstream`](../zcstream): pyramid motion search with quarter-pel refinement and 4-tap interpolation, zcvid deltas, 4×4 integer transform (intra and motion residual), display deblocking. Integer interpolation and inverse transform are shared word for word for bit-exactness across GPUs. |
-| `tests/test_zcvid_proofs.c` | Exhaustive & adversarial proof suite (**22 proofs**) run by `make test` and `make sanitize` |
-| `tests/bench_latent_hybrid.c` | Transform circuit microbenchmarks, RD curves, 1080p multi-thread throughput, Galois-116 2D & Tropical-Simplicial speculative benchmarks |
+| `tests/test_zcvid_proofs.c` | Exhaustive & adversarial proof suite (**23 proofs**) run by `make test` and `make sanitize` |
+| `tests/bench_latent_hybrid.c` | Transform circuit microbenchmarks, RD curves, 1080p multi-thread throughput, Galois-116 2D, Tropical-Simplicial & `ZCRB`/`ZCMV` benchmarks |
 | `tests/bench_image.c` | Real-photograph benchmark comparing token vs range-coded sizes and speeds |
-| `proofs/lean4/` | **5 pure Lean 4** formal proof modules (`0 Mathlib`, `0 sorry`, `0 custom axioms`), verified by `make test-lean` |
+| `proofs/lean4/` | **6 pure Lean 4** formal proof modules (`0 Mathlib`, `0 sorry`, `0 custom axioms`), verified by `make test-lean` |
 | `proofs/dafny/`, `proofs/tq_budget_scan.dfy` | **Dafny** formal proofs for closed-loop ADM/PDQ invariants, rANS headroom, and prefix-sum transform budget scan |
 | `proofs/z3/`, `proofs/encode_checks_z3.py` | **Z3** SMT checks for HLSL shader overflow safety, rANS tables, and pixel-pair bounds |
 | `docs/research/ZCVID_VIDEO_TRANSPORT.md` | Design study (French) |
@@ -86,9 +87,19 @@ All benchmarks below assert **0 bit-exact encoder/decoder mismatch** (`mismatch 
 | `HYBRID_ESR (12T)` | `1.611 ms` | `0.359 ms` | `621 FPS` | — |
 | **`HYBRID_ESR (16T)`** | **`1.426 ms`** | **`0.318 ms`** | **`701 FPS`** | **`68.5%` of a 480 Hz `2.08 ms` budget** |
 
-### 3. Honest Research Ledger (Mathematically Sound, Slower on x86 AVX2)
+### 3. Wavefront-Free Harmonic Intra (`ZCRB`) & Sub-32×32 Merge-MV (`ZCMV`, `0` mismatch)
 
-As an AI benchmark, `zcvid` keeps and publishes negative CPU speed results even when the underlying mathematics is formally verified:
+Built in [`include/zcvid_parallel_intra_mv.h`](include/zcvid_parallel_intra_mv.h) on top of `HYBRID_ESR`:
+
+- **Parallel 2-Pass Red-Black Edge-Weighted Harmonic Intra (`ZCRB`, 0 wavefront)**:
+  - Red blocks (`(bx+by)&1 == 0`) are coded independently from `128`; Black blocks (`(bx+by)&1 == 1`) are predicted in parallel from all 4 decoded Red neighbor borders (`T, B, L, R`) with inverse-gradient edge weighting and an adaptive 1-bit RDO gate (`harm_flag`).
+  - Measured on `512×384` (4 intra scenes × 5 QPs vs `FLAT_128`, `0` mismatch): **`-28.24%` BD-Rate / `+5.24 dB` BD-PSNR** mean (`-26.66%` / `+6.93 dB` Desktop UI, `-49.04%` / `+9.53 dB` Smooth Gradients, `-32.24%` / `+3.99 dB` Mixed HUD, and `-5.03%` / `+0.50 dB` on 45° diagonals/checkerboard thanks to the 1-bit RDO gate).
+- **Sub-32×32 Merge-MV Partitioning (`ZCMV`: `QUADTREE` & Weil 16-State Non-Quadtree `WEIL16` vs fixed `TILE32`)**:
+  - `bench_latent_hybrid` (`512×384` dragged UI window, `0` mismatch, full MV + partition + `HYBRID_ESR` bits): `QUADTREE` = **`-14.46%` BD-Rate / `+0.96 dB`**, `WEIL16` = **`-13.72%` BD-Rate / `+0.90 dB`**. On multi-object scenes with moving windows, HUD overlays, shifted sprites & zoom, sub-32×32 Merge-MV reaches **`-53.87%` BD-Rate / `+7.92 dB`** (`WEIL16`) vs **`-53.33%` / `+7.87 dB`** (`QUADTREE`) over fixed `32×32` tiles.
+
+### 4. Honest Research Ledger (Experiments Kept as Research vs Discarded)
+
+As an AI benchmark, `zcvid` keeps and publishes negative or nuanced results transparently:
 
 - **2D Exact 8×8 Galois-Subfield DCT8 (`116` multiplications vs `192` separable, 400,000 blocks, 0 mismatch)**:
   - Reference 1024-MAC: `27.81 ns/blk`
@@ -100,12 +111,13 @@ As an AI benchmark, `zcvid` keeps and publishes negative CPU speed results even 
   - Coherent video (`93%` match): Sequential `0.177 ms` vs Speculative `1T` `0.570 ms` vs Speculative `8T` `0.518 ms` (`13` rounds, `19,312` rollbacks, `62.7%` hit)
   - Adversarial random: Sequential `0.178 ms` vs Speculative `8T` `0.831 ms` (`12` rounds, `55,709` rollbacks, `36.8%` hit)
   - *Takeaway*: Bit-exact confluence with sequential left/top causal DP holds under arbitrary contention, but round barriers + rollback bookkeeping only pay off when per-block RDO work is much heavier than lightweight candidate scoring.
+- **Discarded after measurement**: Isotropic unweighted Red-Black harmonic Jacobi (`+8.72%` mean BD-Rate, `+94.23%` regression on UI text), 0-bit Inter harmonic residual diffusion (`+0.00` to `+0.38 dB` only), and replacing shift-only `2x`/`0.5x` Jayant ADM or HEVC 4-tap QPel taps with offline-tuned Q8 multipliers (traded higher non-zero trit rate for PSNR or `<= +0.28 dB` on sines / `+0.00 dB` on UI).
 
 ---
 
 ## Formal Verification
 
-The `proofs/` directory contains **zero-`sorry` Lean 4 proofs** (pure Lean 4 core, **no Mathlib dependency**, audited via `#print axioms`), alongside **Dafny** and **Z3** verification artifacts and **22 C11 runtime/exhaustive proofs**:
+The `proofs/` directory contains **zero-`sorry` Lean 4 proofs** (pure Lean 4 core, **no Mathlib dependency**, audited via `#print axioms`), alongside **Dafny** and **Z3** verification artifacts and **23 C11 runtime/exhaustive proofs**:
 
 | Module / Tool | Scope Verified | Highlight Theorems / Checks |
 | :--- | :--- | :--- |
@@ -114,9 +126,10 @@ The `proofs/` directory contains **zero-`sorry` Lean 4 proofs** (pure Lean 4 cor
 | `proofs/lean4/ZcvidDCT8Circuit.lean` | 1D 12-mul DCT8 circuit & Morgenstern circuit lower bounds | `morgenstern_circuit_lower_bound`, `hevc_dct8_2d_morgenstern_bound_from_det` |
 | `proofs/lean4/ZcvidGalois2D.lean` | 2D $\mathbb{Q}(\cos(\pi/16))$ CRT Galois DCT8 exactness | `phi8_no_int_quad_factor`, `dct8_2d_galois_116mul_exact`, `matVec_matMul_assoc` |
 | `proofs/lean4/ZcvidTropicalSimplicial.lean` | Simplicial boundary, Gibbs free-energy lower bound, speculative rollback termination | `simplicial_d1_d0_zero`, `gibbs_ground_state_lb`, `spec_rollback_exact_termination` |
+| `proofs/lean4/ZcvidHahnWeil.lean` | Causal Hahn-Weil semiring (Causal Ghost), Pareto-Weil dominance preservation, Hahn-Cantor isomorphism, Weil exact disjoint tile cover | `addCausal_assoc`, `mulCausal_left_distrib`, `pareto_dom_mul_preserved`, `hahn_cantor_strict_mono`, `weil_disjoint_cover_card`, `popcount_full_iff` |
 | `proofs/dafny/` & `tq_budget_scan.dfy` | CL-ADM/PDQ invariants, rANS headroom, parallel prefix-sum budget scan | Dafny 4.x machine-checked |
 | `proofs/z3/` & `encode_checks_z3.py` | HLSL shader overflow margins, rANS tables, 4-px partner bounds | Z3 SMT unsat proofs |
-| `tests/test_zcvid_proofs.c` | **22 C11 proofs** (`make test`, `make sanitize`) | Includes `[PROOF 21]` (Galois 116-mul) & `[PROOF 22]` (Tropical-Simplicial confluence) |
+| `tests/test_zcvid_proofs.c` | **23 C11 proofs** (`make test`, `make sanitize`) | Includes `[PROOF 21]`–`[PROOF 23]` (Galois 116-mul, Tropical-Simplicial, `ZCRB` & `ZCMV`) |
 
 ---
 
@@ -125,10 +138,10 @@ The `proofs/` directory contains **zero-`sorry` Lean 4 proofs** (pure Lean 4 cor
 With Make (Linux, macOS, Windows MinGW/Clang):
 
 ```sh
-make test                        # packing + codec + 22 formal C11 proofs (-O3 -mavx2)
+make test                        # packing + codec + 23 formal C11 proofs (-O3 -mavx2)
 make sanitize                    # same suite under ASan + UBSan (AVX2 included)
-make bench-latent                # 1D/2D transform circuits, HYBRID_ESR RD & 1080p MT benchmarks
-make test-lean                   # verify all 5 pure Lean 4 proof modules (requires lean)
+make bench-latent                # 1D/2D transform circuits, HYBRID_ESR, ZCRB/ZCMV & 1080p MT benchmarks
+make test-lean                   # verify all 6 pure Lean 4 proof modules (requires lean)
 make bench-image IMG=photo.pgm   # token vs entropy-coded size on a real picture
 ```
 

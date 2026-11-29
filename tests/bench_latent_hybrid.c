@@ -6,6 +6,7 @@
 #include "zcvid_latent_hybrid.h"
 #include "zcvid_galois_dct8.h"
 #include "zcvid_tropical_simplicial.h"
+#include "zcvid_parallel_intra_mv.h"
 
 #include <assert.h>
 #include <math.h>
@@ -814,6 +815,93 @@ static void run_tropical_simplicial_bench(void) {
     free(sp8_m);
 }
 
+static void run_parallel_intra_mv_bench(void) {
+    const int W = SCENE_W, H = SCENE_H;
+    const size_t npix = (size_t)W * (size_t)H;
+    const size_t bs_cap = npix * 4U + 4096U;
+    static const uint32_t qps[NUM_QPS] = { 18U, 24U, 30U, 36U, 42U };
+
+    uint8_t *src = (uint8_t *)malloc(npix);
+    uint8_t *prev = (uint8_t *)malloc(npix);
+    uint8_t *pred = (uint8_t *)malloc(npix);
+    uint8_t *enc_rec = (uint8_t *)malloc(npix);
+    uint8_t *dec_rec = (uint8_t *)malloc(npix);
+    uint8_t *bs = (uint8_t *)malloc(bs_cap);
+    assert(src && prev && pred && enc_rec && dec_rec && bs);
+    memset(pred, 128, npix);
+
+    /* 1. Parallel 2-Pass ZCRB Intra vs FLAT_128 HYBRID_ESR (4 Intra scenes) */
+    printf("=== Parallel 2-Pass Harmonic Intra (ZCRB + RDO Gate) vs FLAT_128 (%dx%d, 0 mismatch) ===\n", W, H);
+    const int use_scenes[4] = { 0, 1, 3, 4 };
+    const char *inames[4] = { "Desktop UI / Text", "Smooth Gradients", "45deg Diag + Check", "Mixed HUD (Intra)" };
+    double bdr_sum = 0.0, bdp_sum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        bool dummy = false;
+        build_scene_wh(use_scenes[i], W, H, src, prev, &dummy);
+        double bpp0[NUM_QPS], psnr0[NUM_QPS], bpp1[NUM_QPS], psnr1[NUM_QPS];
+        for (int qi = 0; qi < NUM_QPS; ++qi) {
+            size_t l0 = zcvid_lh_encode_frame(ZCVID_LH_HYBRID_ESR, src, pred, (uint32_t)W, (uint32_t)H,
+                                              qps[qi], false, bs, bs_cap, enc_rec, NULL);
+            assert(l0 > 12U && zcvid_lh_decode_frame(bs, l0, pred, (uint32_t)W, (uint32_t)H, dec_rec) == 0);
+            assert(memcmp(enc_rec, dec_rec, npix) == 0);
+            bpp0[qi] = ((double)l0 * 8.0) / (double)npix;
+            psnr0[qi] = compute_psnr(src, dec_rec, npix);
+
+            size_t l1 = zcvid_pim_encode_intra_rb(src, (uint32_t)W, (uint32_t)H, qps[qi],
+                                                  bs, bs_cap, enc_rec, NULL);
+            assert(l1 >= 13U && zcvid_pim_decode_intra_rb(bs, l1, (uint32_t)W, (uint32_t)H, dec_rec) == 0);
+            assert(memcmp(enc_rec, dec_rec, npix) == 0);
+            bpp1[qi] = ((double)l1 * 8.0) / (double)npix;
+            psnr1[qi] = compute_psnr(src, dec_rec, npix);
+        }
+        double bdr = 0.0, bdp = 0.0;
+        compute_bd(bpp0, psnr0, bpp1, psnr1, &bdr, &bdp);
+        bdr_sum += bdr; bdp_sum += bdp;
+        printf("  %-22s | ZCRB vs FLAT_128: BD-Rate = %+7.2f%% | BD-PSNR = %+6.2f dB\n",
+               inames[i], bdr, bdp);
+    }
+    printf("  %-22s | Mean BD-Rate = %+7.2f%% | Mean BD-PSNR = %+6.2f dB\n\n",
+           "4-Scene Intra Mean", bdr_sum / 4.0, bdp_sum / 4.0);
+
+    /* 2. Sub-32x32 Merge-MV (QUADTREE & WEIL16 vs TILE32) on Dragged Window */
+    printf("=== Sub-32x32 Merge-MV Partitioning (ZCMV: Quadtree & Weil-16 vs TILE32, 0 mismatch) ===\n");
+    for (int t = 0; t < 2; ++t) {
+        uint8_t *out = (t == 0) ? prev : src;
+        double sx = (t == 0) ? 0.0 : 11.5;
+        double sy = (t == 0) ? 0.0 : 6.25;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                double val = 225.0 - ((double)(y * 30) / (double)H);
+                if ((y % 24) < 2 && x > 24 && x < 180) val = 70.0;
+                double wx = (double)x - sx, wy = (double)y - sy;
+                if (wx >= 110.0 && wx < 334.0 && wy >= 76.0 && wy < 268.0) {
+                    val = 190.0 + 42.0 * sin((wx - 110.0) * 0.21) * cos((wy - 76.0) * 0.17);
+                    if (wy - 76.0 < 22.0) val = 52.0;
+                }
+                out[y * W + x] = (uint8_t)zcvid_dec_clamp_i32((int32_t)llround(val), 0, 255);
+            }
+        }
+    }
+    double m_bpp[3][NUM_QPS], m_psnr[3][NUM_QPS];
+    for (int mm = 0; mm < 3; ++mm) {
+        for (int qi = 0; qi < NUM_QPS; ++qi) {
+            size_t len = zcvid_pim_encode_inter_mv((zcvid_pim_mv_mode_t)mm, src, prev, (uint32_t)W, (uint32_t)H,
+                                                   qps[qi], bs, bs_cap, NULL, enc_rec, NULL);
+            assert(len >= 32U && zcvid_pim_decode_inter_mv(bs, len, prev, (uint32_t)W, (uint32_t)H, dec_rec) == 0);
+            assert(memcmp(enc_rec, dec_rec, npix) == 0);
+            m_bpp[mm][qi] = ((double)len * 8.0) / (double)npix;
+            m_psnr[mm][qi] = compute_psnr(src, dec_rec, npix);
+        }
+    }
+    double qbdr = 0.0, qbdp = 0.0, wbdr = 0.0, wbdp = 0.0;
+    compute_bd(m_bpp[0], m_psnr[0], m_bpp[1], m_psnr[1], &qbdr, &qbdp);
+    compute_bd(m_bpp[0], m_psnr[0], m_bpp[2], m_psnr[2], &wbdr, &wbdp);
+    printf("  Dragged UI Window      | Quadtree vs TILE32: BD-Rate = %+7.2f%% | BD-PSNR = %+6.2f dB\n", qbdr, qbdp);
+    printf("  Dragged UI Window      | Weil-16  vs TILE32: BD-Rate = %+7.2f%% | BD-PSNR = %+6.2f dB\n\n", wbdr, wbdp);
+
+    free(src); free(prev); free(pred); free(enc_rec); free(dec_rec); free(bs);
+}
+
 int main(void) {
     run_unit_and_edge_tests();
 
@@ -964,5 +1052,6 @@ int main(void) {
     run_1080p_realtime_bench();
     run_galois_2d_microbench();
     run_tropical_simplicial_bench();
+    run_parallel_intra_mv_bench();
     return 0;
 }
