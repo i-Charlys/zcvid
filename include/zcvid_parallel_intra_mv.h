@@ -1311,8 +1311,9 @@ static int zcvid_pim_decode_inter_mv(const uint8_t *bs, size_t len, const uint8_
                         }
                         if (found) break;
                     }
-                    uint32_t sh = zcrudp_rc_dec_bit(&dc, &mm.shape_bit[0])
-                                | (zcrudp_rc_dec_bit(&dc, &mm.shape_bit[1]) << 1);
+                    uint32_t sh0 = zcrudp_rc_dec_bit(&dc, &mm.shape_bit[0]);
+                    uint32_t sh1 = zcrudp_rc_dec_bit(&dc, &mm.shape_bit[1]);
+                    uint32_t sh = sh0 | (sh1 << 1);
                     uint8_t idx = zcvid_pim_dec_idx(&dc, &mm, K);
                     if (idx >= K) { free(mc_pred); return -1; }
                     int wc = (sh >= 2U) ? 2 : 1;
