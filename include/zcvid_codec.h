@@ -18,12 +18,9 @@
 #include "protocol_zcvid.h"
 #include "zcvid_entropy.h"
 #include "zcvid_rans.h"
+#include "zcvid_simd.h"
 #include <assert.h>
 #include <string.h>
-
-#ifdef __AVX2__
-#include <immintrin.h>
-#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -169,15 +166,12 @@ static inline uint8_t zcrudp_adm_update_delta(uint8_t cur_delta,
                                               zcrudp_trit_t trit,
                                               uint8_t delta_min,
                                               uint8_t delta_max) {
-    if (delta_min >= delta_max) {
-        return delta_min;
-    }
-    if (trit == 0) {
-        uint16_t half = (uint16_t)cur_delta >> 1;
-        return (half < delta_min) ? delta_min : (uint8_t)half;
-    }
-    uint16_t dbl = (uint16_t)cur_delta << 1;
-    return (dbl > delta_max) ? delta_max : (uint8_t)dbl;
+    uint32_t half = (uint32_t)cur_delta >> 1;
+    half = (half < delta_min) ? delta_min : half;
+    uint32_t dbl  = (uint32_t)cur_delta << 1;
+    dbl  = (dbl > delta_max) ? delta_max : dbl;
+    uint32_t cand = (trit == 0) ? half : dbl;
+    return (uint8_t)((delta_min >= delta_max) ? delta_min : cand);
 }
 
 /* =========================================================================
@@ -194,8 +188,8 @@ static inline void zcrudp_zcvid_decay_plane(uint8_t * ZCRUDP_RESTRICT canvas,
                                               uint8_t neutral_y) {
     size_t i = 0;
 
-#ifdef __AVX2__
-    if (len >= 16) {
+#if ZCVID_HAVE_AVX2
+    if (len >= 16U && zcvid_cpu_has_avx2()) {
         /* |y - neutral| * gamma fits an unsigned 16-bit lane for any neutral_y
          * (255 * 255 = 65025); the sign is put back after the shift, which is
          * the truncation toward zero of the scalar path. */
@@ -224,6 +218,29 @@ static inline void zcrudp_zcvid_decay_plane(uint8_t * ZCRUDP_RESTRICT canvas,
             __m256i p = _mm256_packus_epi16(r, r);
             p = _mm256_permute4x64_epi64(p, 0xD8);
             _mm_storeu_si128((__m128i *)(canvas + i), _mm256_castsi256_si128(p));
+        }
+    }
+#elif ZCVID_HAVE_NEON
+    if (len >= 16U && zcvid_cpu_has_neon()) {
+        const int16x8_t v_neutral = vdupq_n_s16((int16_t)neutral_y);
+        const uint16x8_t v_gamma = vdupq_n_u16((uint16_t)gamma_q8);
+        const int16x8_t v_zero = vdupq_n_s16(0);
+
+        for (; i + 16U <= len; i += 16U) {
+            uint8x16_t v = vld1q_u8(canvas + i);
+            int16x8_t y0 = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v)));
+            int16x8_t y1 = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(v)));
+            int16x8_t d0 = vsubq_s16(y0, v_neutral);
+            int16x8_t d1 = vsubq_s16(y1, v_neutral);
+            uint16x8_t ad0 = vreinterpretq_u16_s16(vabsq_s16(d0));
+            uint16x8_t ad1 = vreinterpretq_u16_s16(vabsq_s16(d1));
+            int16x8_t q0 = vreinterpretq_s16_u16(vshrq_n_u16(vmulq_u16(ad0, v_gamma), 8));
+            int16x8_t q1 = vreinterpretq_s16_u16(vshrq_n_u16(vmulq_u16(ad1, v_gamma), 8));
+            int16x8_t sq0 = vbslq_s16(vcltq_s16(d0, v_zero), vnegq_s16(q0), q0);
+            int16x8_t sq1 = vbslq_s16(vcltq_s16(d1, v_zero), vnegq_s16(q1), q1);
+            int16x8_t r0 = vaddq_s16(v_neutral, sq0);
+            int16x8_t r1 = vaddq_s16(v_neutral, sq1);
+            vst1q_u8(canvas + i, vcombine_u8(vqmovun_s16(r0), vqmovun_s16(r1)));
         }
     }
 #endif
@@ -316,9 +333,11 @@ ZCRUDP_ZCVID_INLINE zcrudp_trit_t zcrudp_zcvid_encode_sample(uint8_t cur,
     return t;
 }
 
-#ifdef __AVX2__
-#define ZCRUDP_ALIGNAS32 _Alignas(32)
+#ifndef ZCRUDP_ALIGNAS32
+#define ZCRUDP_ALIGNAS32 ZCVID_SIMD_ALIGNAS(32)
+#endif
 
+#if ZCVID_HAVE_AVX2
 /** Writes the low 10 bytes of @p v to @p dst, and nothing else. */
 static inline void zcrudp_zcvid_store10(uint8_t *dst, __m128i v) {
     uint16_t tail = (uint16_t)_mm_extract_epi16(v, 4);
@@ -532,6 +551,212 @@ static inline void zcrudp_zcvid_apply_block_avx2(uint8_t *canvas,
         zcrudp_zcvid_store10(delta_buf, nd);
     }
 }
+#elif ZCVID_HAVE_NEON
+/** Writes the low 10 bytes of @p v to @p dst, and nothing else. */
+static inline void zcrudp_zcvid_store10_neon(uint8_t *dst, uint8x16_t v) {
+    uint16_t tail = vgetq_lane_u16(vreinterpretq_u16_u8(v), 4);
+    vst1_u8(dst, vget_low_u8(v));
+    memcpy(dst + 8, &tail, 2);
+}
+
+static inline uint16x8_t zcrudp_zcvid_mulhi_u16_neon(uint16x8_t a, uint16x8_t b) {
+    return vcombine_u16(
+        vshrn_n_u32(vmull_u16(vget_low_u16(a), vget_low_u16(b)), 16),
+        vshrn_n_u32(vmull_u16(vget_high_u16(a), vget_high_u16(b)), 16));
+}
+
+static inline bool zcrudp_zcvid_encode_block_neon(const uint8_t *src,
+                                                    uint8_t *ref,
+                                                    uint8_t *delta_buf,
+                                                    const zcrudp_zcvid_config_t *cfg,
+                                                    int8_t trits[16]) {
+    static const uint8_t lane10_arr[16] = {
+        0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+        0xFFU, 0xFFU, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U
+    };
+    const uint8x16_t lane10 = vld1q_u8(lane10_arr);
+    const uint8x16_t zero = vdupq_n_u8(0U);
+    const uint8x16_t v_thr = vdupq_n_u8(cfg->threshold);
+    const uint8x16_t v_dmin = vdupq_n_u8(cfg->delta_min);
+
+    const uint8x16_t s = vld1q_u8(src);
+    const uint8x16_t r = vld1q_u8(ref);
+    const uint8x16_t d = (delta_buf != NULL) ? vld1q_u8(delta_buf) : v_dmin;
+
+    int16x8_t dec_lo, dec_hi;
+    uint8x16_t r_dec;
+    if (cfg->no_decay) {
+        dec_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(r)));
+        dec_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(r)));
+        r_dec = r;
+    } else {
+        const int16x8_t v_neutral = vdupq_n_s16((int16_t)cfg->neutral_y);
+        const uint16x8_t v_gamma = vdupq_n_u16((uint16_t)cfg->gamma_q8);
+        const int16x8_t v_z16 = vdupq_n_s16(0);
+        int16x8_t df_lo = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(r))), v_neutral);
+        int16x8_t df_hi = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(r))), v_neutral);
+        int16x8_t q_lo = vreinterpretq_s16_u16(vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(vabsq_s16(df_lo)), v_gamma), 8));
+        int16x8_t q_hi = vreinterpretq_s16_u16(vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(vabsq_s16(df_hi)), v_gamma), 8));
+        dec_lo = vaddq_s16(v_neutral, vbslq_s16(vcltq_s16(df_lo, v_z16), vnegq_s16(q_lo), q_lo));
+        dec_hi = vaddq_s16(v_neutral, vbslq_s16(vcltq_s16(df_hi, v_z16), vnegq_s16(q_hi), q_hi));
+        r_dec = vcombine_u8(vqmovun_s16(dec_lo), vqmovun_s16(dec_hi));
+    }
+
+    const uint8x16_t mag = vabdq_u8(s, r_dec);
+    const uint8x16_t dn = vqsubq_u8(r_dec, s);
+
+    const uint8x16_t half = vshrq_n_u8(d, 1);
+    const uint8x16_t lim = vmaxq_u8(v_thr, half);
+    const uint8x16_t nz = vandq_u8(vcgtq_u8(mag, lim), lane10);
+    const uint8x16_t neg = vandq_u8(vcgtq_u8(dn, zero), nz);
+
+    const int8x16_t t8 = vorrq_s8(
+        vreinterpretq_s8_u8(vandq_u8(nz, vdupq_n_u8(1U))),
+        vreinterpretq_s8_u8(neg));
+    vst1q_s8(trits, t8);
+
+    uint64x2_t nz64 = vreinterpretq_u64_u8(nz);
+    bool coded = ((vgetq_lane_u64(nz64, 0) | vgetq_lane_u64(nz64, 1)) != 0ULL);
+    if (delta_buf != NULL) {
+        const uint8x16_t over = vandq_u8(vcgtq_u8(mag, v_thr), lane10);
+        const uint8x16_t can_shrink = vandq_u8(vcgtq_u8(d, v_dmin), over);
+        const uint8x16_t shrink = vbicq_u8(can_shrink, nz);
+        uint64x2_t sh64 = vreinterpretq_u64_u8(shrink);
+        coded = coded || ((vgetq_lane_u64(sh64, 0) | vgetq_lane_u64(sh64, 1)) != 0ULL);
+    }
+
+    const int16x8_t d_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(d)));
+    const int16x8_t d_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(d)));
+    const int16x8_t t_lo = vmovl_s8(vget_low_s8(t8));
+    const int16x8_t t_hi = vmovl_s8(vget_high_s8(t8));
+    const int16x8_t nv_lo = vmlaq_s16(dec_lo, t_lo, d_lo);
+    const int16x8_t nv_hi = vmlaq_s16(dec_hi, t_hi, d_hi);
+    const uint8x16_t pk = vcombine_u8(vqmovun_s16(nv_lo), vqmovun_s16(nv_hi));
+    zcrudp_zcvid_store10_neon(ref, pk);
+
+    if (coded && delta_buf != NULL) {
+        uint8x16_t nd;
+        if (cfg->delta_min >= cfg->delta_max) {
+            nd = v_dmin;
+        } else {
+            const uint8x16_t dbl = vminq_u8(vqaddq_u8(d, d), vdupq_n_u8(cfg->delta_max));
+            const uint8x16_t hlv = vmaxq_u8(half, v_dmin);
+            nd = vbslq_u8(nz, dbl, hlv);
+        }
+        zcrudp_zcvid_store10_neon(delta_buf, nd);
+    }
+    return coded;
+}
+
+static inline void zcrudp_zcvid_unpack10_neon(uint16_t tok, int8_t trits[16]) {
+    const uint32_t w = tok;
+    const uint32_t hi = (w * 69043U) >> 24;
+    const uint32_t lo = w - hi * ZCRUDP_TRIT_MAX_5P;
+    static const uint16_t recip_arr[4] = { 21846U, 7282U, 2428U, 810U };
+    const uint16x4_t recip4 = vld1_u16(recip_arr);
+    const uint16x4_t v_lo = vdup_n_u16((uint16_t)lo);
+    const uint16x4_t v_hi = vdup_n_u16((uint16_t)hi);
+    const uint16x4_t q_lo = vshrn_n_u32(vmull_u16(v_lo, recip4), 16);
+    const uint16x4_t q_hi = vshrn_n_u32(vmull_u16(v_hi, recip4), 16);
+    const uint16x4_t x_lo = vext_u16(v_lo, q_lo, 3);
+    const uint16x4_t x_hi = vext_u16(v_hi, q_hi, 3);
+    const uint16x4_t three = vdup_n_u16(3U);
+    const int16x4_t t_lo = vsub_s16(vreinterpret_s16_u16(vsub_u16(x_lo, vmul_u16(q_lo, three))), vdup_n_s16(1));
+    const int16x4_t t_hi = vsub_s16(vreinterpret_s16_u16(vsub_u16(x_hi, vmul_u16(q_hi, three))), vdup_n_s16(1));
+    const int8x8_t p8 = vqmovn_s16(vcombine_s16(t_lo, t_hi));
+    int8_t tmp[8];
+    vst1_s8(tmp, p8);
+    trits[0] = tmp[0];
+    trits[1] = tmp[1];
+    trits[2] = tmp[2];
+    trits[3] = tmp[3];
+    trits[4] = (int8_t)((int16_t)vget_lane_u16(q_lo, 3) - 1);
+    trits[5] = tmp[4];
+    trits[6] = tmp[5];
+    trits[7] = tmp[6];
+    trits[8] = tmp[7];
+    trits[9] = (int8_t)((int16_t)vget_lane_u16(q_hi, 3) - 1);
+}
+
+static inline void zcrudp_zcvid_unpack10_x16_neon(const uint16_t toks[16],
+                                                    int8_t trits_out[16][16]) {
+    const uint16x8_t gm_c = vdupq_n_u16(3507U);
+    const uint16x8_t v_243 = vdupq_n_u16(243U);
+    const uint16x8_t r1 = vdupq_n_u16(21846U);
+    const uint16x8_t r2 = vdupq_n_u16(7282U);
+    const uint16x8_t r3 = vdupq_n_u16(2428U);
+    const uint16x8_t r4 = vdupq_n_u16(810U);
+    const uint16x8_t v3 = vdupq_n_u16(3U);
+    const int16x8_t v1 = vdupq_n_s16(1);
+
+    for (size_t half = 0U; half < 2U; half++) {
+        const uint16x8_t w = vld1q_u16(toks + half * 8U);
+        const uint16x8_t hi = vshrq_n_u16(vaddq_u16(w, zcrudp_zcvid_mulhi_u16_neon(w, gm_c)), 8);
+        const uint16x8_t lo = vsubq_u16(w, vmulq_u16(hi, v_243));
+
+        const uint16x8_t lq1 = zcrudp_zcvid_mulhi_u16_neon(lo, r1);
+        const uint16x8_t lq2 = zcrudp_zcvid_mulhi_u16_neon(lo, r2);
+        const uint16x8_t lq3 = zcrudp_zcvid_mulhi_u16_neon(lo, r3);
+        const uint16x8_t lq4 = zcrudp_zcvid_mulhi_u16_neon(lo, r4);
+
+        const uint16x8_t hq1 = zcrudp_zcvid_mulhi_u16_neon(hi, r1);
+        const uint16x8_t hq2 = zcrudp_zcvid_mulhi_u16_neon(hi, r2);
+        const uint16x8_t hq3 = zcrudp_zcvid_mulhi_u16_neon(hi, r3);
+        const uint16x8_t hq4 = zcrudp_zcvid_mulhi_u16_neon(hi, r4);
+
+        int16_t rows[10][8];
+        vst1q_s16(rows[0], vsubq_s16(vreinterpretq_s16_u16(vsubq_u16(lo,  vmulq_u16(lq1, v3))), v1));
+        vst1q_s16(rows[1], vsubq_s16(vreinterpretq_s16_u16(vsubq_u16(lq1, vmulq_u16(lq2, v3))), v1));
+        vst1q_s16(rows[2], vsubq_s16(vreinterpretq_s16_u16(vsubq_u16(lq2, vmulq_u16(lq3, v3))), v1));
+        vst1q_s16(rows[3], vsubq_s16(vreinterpretq_s16_u16(vsubq_u16(lq3, vmulq_u16(lq4, v3))), v1));
+        vst1q_s16(rows[4], vsubq_s16(vreinterpretq_s16_u16(lq4), v1));
+
+        vst1q_s16(rows[5], vsubq_s16(vreinterpretq_s16_u16(vsubq_u16(hi,  vmulq_u16(hq1, v3))), v1));
+        vst1q_s16(rows[6], vsubq_s16(vreinterpretq_s16_u16(vsubq_u16(hq1, vmulq_u16(hq2, v3))), v1));
+        vst1q_s16(rows[7], vsubq_s16(vreinterpretq_s16_u16(vsubq_u16(hq2, vmulq_u16(hq3, v3))), v1));
+        vst1q_s16(rows[8], vsubq_s16(vreinterpretq_s16_u16(vsubq_u16(hq3, vmulq_u16(hq4, v3))), v1));
+        vst1q_s16(rows[9], vsubq_s16(vreinterpretq_s16_u16(hq4), v1));
+
+        for (size_t k = 0U; k < 8U; k++) {
+            for (size_t j = 0U; j < 10U; j++) {
+                trits_out[half * 8U + k][j] = (int8_t)rows[j][k];
+            }
+        }
+    }
+}
+
+static inline void zcrudp_zcvid_apply_block_neon(uint8_t *canvas,
+                                                   uint8_t *delta_buf,
+                                                   const zcrudp_zcvid_config_t *cfg,
+                                                   const int8_t trits[16]) {
+    static const int8_t lane10_arr[16] = {
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0
+    };
+    const int8x16_t lane10 = vld1q_s8(lane10_arr);
+    const int8x16_t zero = vdupq_n_s8(0);
+    const uint8x16_t v_dmin = vdupq_n_u8(cfg->delta_min);
+    const int8x16_t t = vandq_s8(vld1q_s8(trits), lane10);
+    const uint8x16_t c = vld1q_u8(canvas);
+    const uint8x16_t d = (delta_buf != NULL) ? vld1q_u8(delta_buf) : v_dmin;
+    const uint8x16_t pos = vcgtq_s8(t, zero);
+    const uint8x16_t neg = vcltq_s8(t, zero);
+
+    uint8x16_t nc = vbslq_u8(pos, vqaddq_u8(c, d), c);
+    nc = vbslq_u8(neg, vqsubq_u8(c, d), nc);
+    zcrudp_zcvid_store10_neon(canvas, nc);
+
+    if (delta_buf != NULL) {
+        uint8x16_t nd;
+        if (cfg->delta_min >= cfg->delta_max) {
+            nd = v_dmin;
+        } else {
+            const uint8x16_t half = vshrq_n_u8(d, 1);
+            const uint8x16_t dbl = vminq_u8(vqaddq_u8(d, d), vdupq_n_u8(cfg->delta_max));
+            nd = vbslq_u8(vorrq_u8(pos, neg), dbl, vmaxq_u8(half, v_dmin));
+        }
+        zcrudp_zcvid_store10_neon(delta_buf, nd);
+    }
+}
 #endif
 
 /* =========================================================================
@@ -567,8 +792,8 @@ ZCRUDP_ZCVID_INLINE void zcrudp_zcvid_ec_up_contexts(const zcrudp_tec_model_t *m
         memset(ups, 0, 16);
         return;
     }
-#ifdef __AVX2__
-    if (!is_2x) {
+#if ZCVID_HAVE_AVX2
+    if (!is_2x && zcvid_cpu_has_avx2()) {
         const size_t pos = (base - stride - lstep) & ZCRUDP_TEC_HIST_MASK;
         if (pos + 2U * lstep + 16U <= ZCRUDP_TEC_HIST_SZ) {
             const __m128i one = _mm_set1_epi8(1);
@@ -584,6 +809,27 @@ ZCRUDP_ZCVID_INLINE void zcrudp_zcvid_ec_up_contexts(const zcrudp_tec_model_t *m
                                                _mm_cmpeq_epi8(u, zero));
             _mm_storeu_si128((__m128i *)upz, z);
             _mm_storeu_si128((__m128i *)ups, sg);
+            return;
+        }
+    }
+#elif ZCVID_HAVE_NEON
+    if (!is_2x && zcvid_cpu_has_neon()) {
+        const size_t pos = (base - stride - lstep) & ZCRUDP_TEC_HIST_MASK;
+        if (pos + 2U * lstep + 16U <= ZCRUDP_TEC_HIST_SZ) {
+            const uint8x16_t one = vdupq_n_u8(1U);
+            const uint8x16_t zero = vdupq_n_u8(0U);
+            const uint8x16_t ul = vld1q_u8(hist + pos);
+            const uint8x16_t u  = vld1q_u8(hist + pos + lstep);
+            const uint8x16_t ur = vld1q_u8(hist + pos + 2U * lstep);
+            const uint8x16_t side = vaddq_u8(vminq_u8(ul, one), vminq_u8(ur, one));
+            const uint8x16_t z = vaddq_u8(vshlq_n_u8(vminq_u8(u, one), 2),
+                                          vshlq_n_u8(side, 3));
+            const uint8x16_t sg = vbslq_u8(
+                vceqq_u8(u, zero),
+                vbslq_u8(vceqq_u8(ul, zero), ur, ul),
+                u);
+            vst1q_u8(upz, z);
+            vst1q_u8(ups, sg);
             return;
         }
     }
@@ -1406,7 +1652,11 @@ static inline size_t zcrudp_zcvid_encode_plane_range(const uint8_t * ZCRUDP_REST
     zcrudp_zcvid_emit_t em;
     zcrudp_zcvid_emit_init(&em, cfg, len, plane_id, frame_id, false, pkt_buf, cb, user_ctx);
 
-#ifdef __AVX2__
+#if ZCVID_HAVE_AVX2 || ZCVID_HAVE_NEON
+    const bool use_avx2 = (zcvid_cpu_has_avx2() != 0);
+    const bool use_neon = (!use_avx2 && zcvid_cpu_has_neon() != 0);
+    (void)use_avx2;
+    (void)use_neon;
     const uint32_t max_dist = (cfg->neutral_y > (uint8_t)(255U - cfg->neutral_y))
         ? (uint32_t)cfg->neutral_y : (uint32_t)(255U - cfg->neutral_y);
     const uint32_t max_decay_shift = cfg->no_decay
@@ -1419,12 +1669,12 @@ static inline size_t zcrudp_zcvid_encode_plane_range(const uint8_t * ZCRUDP_REST
     for (size_t blk = blk_begin; blk < blk_end; blk++) {
         size_t base = blk * 10U;
 
-#ifdef __AVX2__
+#if ZCVID_HAVE_AVX2
         /* Stationary-region skip: 80 pixels (8 blocks) at a time. A skipped
          * block only decays, with or without ADM (its steps are kept).
          * With PDQ, |src - dec| <= |src - ref| + max_decay_shift <= threshold
          * whenever |src - ref| <= fast_skip_thr, preserving 100% scalar parity. */
-        if (can_fast_skip && base + 80U <= len && (blk + 8U) <= blk_end) {
+        if (use_avx2 && can_fast_skip && base + 80U <= len && (blk + 8U) <= blk_end) {
             const __m256i vt = _mm256_set1_epi8((char)fast_skip_thr);
 
             __m256i vs0 = _mm256_loadu_si256((const __m256i *)(src + base));
@@ -1452,6 +1702,24 @@ static inline size_t zcrudp_zcvid_encode_plane_range(const uint8_t * ZCRUDP_REST
                 continue;
             }
         }
+#elif ZCVID_HAVE_NEON
+        if (use_neon && can_fast_skip && base + 80U <= len && (blk + 8U) <= blk_end) {
+            const uint8x16_t vt = vdupq_n_u8(fast_skip_thr);
+            uint8x16_t over = vdupq_n_u8(0U);
+            for (size_t off = 0U; off < 80U; off += 16U) {
+                uint8x16_t ad = vabdq_u8(vld1q_u8(src + base + off),
+                                         vld1q_u8(ref + base + off));
+                over = vorrq_u8(over, vqsubq_u8(ad, vt));
+            }
+            uint64x2_t o64 = vreinterpretq_u64_u8(over);
+            if ((vgetq_lane_u64(o64, 0) | vgetq_lane_u64(o64, 1)) == 0ULL) {
+                if (!cfg->no_decay) {
+                    zcrudp_zcvid_decay_plane(ref + base, 80U, cfg->gamma_q8, cfg->neutral_y);
+                }
+                blk += 7U; /* loop increments +1 -> total +8 */
+                continue;
+            }
+        }
 #endif
 
         zcrudp_zcvid_config_t bcfg = *cfg;
@@ -1461,14 +1729,24 @@ static inline size_t zcrudp_zcvid_encode_plane_range(const uint8_t * ZCRUDP_REST
                 src, base, len, cfg->width, jnd_lstep, cfg->threshold, cfg->jnd_boost);
         }
 
-#ifdef __AVX2__
-        if ((blk + 1U) < blk_end && base + 16U <= len) {
+#if ZCVID_HAVE_AVX2
+        if (use_avx2 && (blk + 1U) < blk_end && base + 16U <= len) {
             /* One whole block per iteration, same arithmetic as
              * zcrudp_zcvid_encode_sample() and zcrudp_adm_update_delta().
              * 16 bytes are loaded, only the 10 of this block are written back
              * (the next 6 may belong to another worker's slice). */
             ZCRUDP_ALIGNAS32 int8_t block_trits[16];
             if (zcrudp_zcvid_encode_block_avx2(src + base, ref + base,
+                                                 delta_buf ? delta_buf + base : NULL,
+                                                 &bcfg, block_trits)) {
+                zcrudp_zcvid_emit_block(&em, blk, block_trits);
+            }
+            continue;
+        }
+#elif ZCVID_HAVE_NEON
+        if (use_neon && (blk + 1U) < blk_end && base + 16U <= len) {
+            ZCRUDP_ALIGNAS32 int8_t block_trits[16];
+            if (zcrudp_zcvid_encode_block_neon(src + base, ref + base,
                                                  delta_buf ? delta_buf + base : NULL,
                                                  &bcfg, block_trits)) {
                 zcrudp_zcvid_emit_block(&em, blk, block_trits);
@@ -1597,10 +1875,16 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_tokens(const uint8_t *payload,
         return false;
     }
 
+#if ZCVID_HAVE_AVX2 || ZCVID_HAVE_NEON
+    const bool use_avx2 = (zcvid_cpu_has_avx2() != 0);
+    const bool use_neon = (!use_avx2 && zcvid_cpu_has_neon() != 0);
+    (void)use_avx2;
+    (void)use_neon;
+#endif
     for (uint16_t t = 0; t < hdr->num_tokens; t++) {
-#ifdef __AVX2__
+#if ZCVID_HAVE_AVX2
         /* Batch-unpack 16 consecutive non-RLE 1x tokens in parallel via Granlund-Montgomery 243 */
-        if (!is_2x && (size_t)t + 16U < (size_t)hdr->num_tokens &&
+        if (use_avx2 && !is_2x && (size_t)t + 16U < (size_t)hdr->num_tokens &&
             blk + 16U <= total_blocks && (blk + 16U) * 10U + 6U <= plane_len) {
             uint16_t batch[16];
             bool all_data = true;
@@ -1625,6 +1909,32 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_tokens(const uint8_t *payload,
                 continue;
             }
         }
+#elif ZCVID_HAVE_NEON
+        if (use_neon && !is_2x && (size_t)t + 16U < (size_t)hdr->num_tokens &&
+            blk + 16U <= total_blocks && (blk + 16U) * 10U + 6U <= plane_len) {
+            uint16_t batch[16];
+            bool all_data = true;
+            for (size_t k = 0U; k < 16U; k++) {
+                uint16_t w = zcrudp_zcvid_read_u16_le(payload + ((size_t)t + k) * 2U);
+                if (w >= ZCRUDP_TRIT_MAX_10P) {
+                    all_data = false;
+                    break;
+                }
+                batch[k] = w;
+            }
+            if (all_data) {
+                ZCRUDP_ALIGNAS32 int8_t trits16[16][16];
+                zcrudp_zcvid_unpack10_x16_neon(batch, trits16);
+                for (size_t k = 0U; k < 16U; k++) {
+                    zcrudp_zcvid_apply_block_neon(canvas + blk * 10U,
+                                                    delta_buf ? delta_buf + blk * 10U : NULL,
+                                                    cfg, trits16[k]);
+                    blk++;
+                }
+                t += 15U; /* loop increments +1 -> total +16 */
+                continue;
+            }
+        }
 #endif
         uint16_t tok = zcrudp_zcvid_read_u16_le(payload + (size_t)t * 2U);
         if (tok >= ZCRUDP_TRIT_MAX_10P) {
@@ -1638,11 +1948,20 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_tokens(const uint8_t *payload,
         if (blk >= total_blocks) {
             return false;
         }
-#ifdef __AVX2__
-        if (!is_2x && (t + 1U) < hdr->num_tokens && blk * 10U + 16U <= plane_len) {
+#if ZCVID_HAVE_AVX2
+        if (use_avx2 && !is_2x && (t + 1U) < hdr->num_tokens && blk * 10U + 16U <= plane_len) {
             ZCRUDP_ALIGNAS32 int8_t wide[16];
             zcrudp_zcvid_unpack10_avx2(tok, wide);
             zcrudp_zcvid_apply_block_avx2(canvas + blk * 10U,
+                                            delta_buf ? delta_buf + blk * 10U : NULL, cfg, wide);
+            blk++;
+            continue;
+        }
+#elif ZCVID_HAVE_NEON
+        if (use_neon && !is_2x && (t + 1U) < hdr->num_tokens && blk * 10U + 16U <= plane_len) {
+            ZCRUDP_ALIGNAS32 int8_t wide[16];
+            zcrudp_zcvid_unpack10_neon(tok, wide);
+            zcrudp_zcvid_apply_block_neon(canvas + blk * 10U,
                                             delta_buf ? delta_buf + blk * 10U : NULL, cfg, wide);
             blk++;
             continue;
@@ -1683,15 +2002,30 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_rv2(const uint8_t *payload,
     size_t blk = hdr->start_block;
     if (blk > total_blocks) return false;
 
+#if ZCVID_HAVE_AVX2 || ZCVID_HAVE_NEON
+    const bool use_avx2 = (zcvid_cpu_has_avx2() != 0);
+    const bool use_neon = (!use_avx2 && zcvid_cpu_has_neon() != 0);
+    (void)use_avx2;
+    (void)use_neon;
+#endif
     for (uint16_t t = 0; t < hdr->num_tokens; t++) {
         uint16_t tok = zcrudp_zcvid_read_u16_le(payload + (size_t)t * 2U);
         if (tok < ZCRUDP_TRIT_MAX_10P) {
             if (blk >= total_blocks) return false;
-#ifdef __AVX2__
-            if ((t + 1U) < hdr->num_tokens && blk * 10U + 16U <= plane_len) {
+#if ZCVID_HAVE_AVX2
+            if (use_avx2 && (t + 1U) < hdr->num_tokens && blk * 10U + 16U <= plane_len) {
                 ZCRUDP_ALIGNAS32 int8_t wide[16];
                 zcrudp_zcvid_unpack10_avx2(tok, wide);
                 zcrudp_zcvid_apply_block_avx2(canvas + blk * 10U,
+                                                delta_buf ? delta_buf + blk * 10U : NULL, cfg, wide);
+                blk++;
+                continue;
+            }
+#elif ZCVID_HAVE_NEON
+            if (use_neon && (t + 1U) < hdr->num_tokens && blk * 10U + 16U <= plane_len) {
+                ZCRUDP_ALIGNAS32 int8_t wide[16];
+                zcrudp_zcvid_unpack10_neon(tok, wide);
+                zcrudp_zcvid_apply_block_neon(canvas + blk * 10U,
                                                 delta_buf ? delta_buf + blk * 10U : NULL, cfg, wide);
                 blk++;
                 continue;
@@ -1772,6 +2106,12 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_ec(const uint8_t *payload,
     if (blk > total_blocks) {
         return false;
     }
+#if ZCVID_HAVE_AVX2 || ZCVID_HAVE_NEON
+    const bool use_avx2 = (zcvid_cpu_has_avx2() != 0);
+    const bool use_neon = (!use_avx2 && zcvid_cpu_has_neon() != 0);
+    (void)use_avx2;
+    (void)use_neon;
+#endif
     for (uint16_t t = 0; t < hdr->num_tokens; t++) {
         if (t > 0U) {
             uint64_t run = zcrudp_tec_dec_run(&rc, &model);
@@ -1784,15 +2124,18 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_ec(const uint8_t *payload,
         if (blk >= total_blocks) {
             return false;
         }
-#ifdef __AVX2__
         ZCRUDP_ALIGNAS32 zcrudp_trit_t trits[16];
-#else
-        zcrudp_trit_t trits[10];
-#endif
         zcrudp_zcvid_ec_get_block(&rc, &model, blk * span, plane_len, is_2x, il, trits);
-#ifdef __AVX2__
-        if (!is_2x && (t + 1U) < hdr->num_tokens && blk * 10U + 16U <= plane_len) {
+#if ZCVID_HAVE_AVX2
+        if (use_avx2 && !is_2x && (t + 1U) < hdr->num_tokens && blk * 10U + 16U <= plane_len) {
             zcrudp_zcvid_apply_block_avx2(canvas + blk * 10U,
+                                            delta_buf ? delta_buf + blk * 10U : NULL, cfg, trits);
+            blk++;
+            continue;
+        }
+#elif ZCVID_HAVE_NEON
+        if (use_neon && !is_2x && (t + 1U) < hdr->num_tokens && blk * 10U + 16U <= plane_len) {
+            zcrudp_zcvid_apply_block_neon(canvas + blk * 10U,
                                             delta_buf ? delta_buf + blk * 10U : NULL, cfg, trits);
             blk++;
             continue;
@@ -1842,11 +2185,7 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_rans(const uint8_t *payload,
         return false;
     }
 
-#ifdef __AVX2__
     ZCRUDP_ALIGNAS32 zcrudp_trit_t trits[ZCRUDP_RANS_MAX_BLOCKS * 10U + 16U];
-#else
-    zcrudp_trit_t trits[ZCRUDP_RANS_MAX_BLOCKS * 10U + 16U];
-#endif
     const size_t total_trits = k * 10U;
     memset(trits, 0, total_trits);
 
@@ -1878,6 +2217,12 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_rans(const uint8_t *payload,
     if (blk > total_blocks) return false;
     size_t s_off = 0U;
 
+#if ZCVID_HAVE_AVX2 || ZCVID_HAVE_NEON
+    const bool use_avx2 = (zcvid_cpu_has_avx2() != 0);
+    const bool use_neon = (!use_avx2 && zcvid_cpu_has_neon() != 0);
+    (void)use_avx2;
+    (void)use_neon;
+#endif
     for (size_t bi = 0U; bi < k; bi++) {
         if (bi > 0U) {
             if ((skip_mask[bi >> 3] & (1U << (bi & 7U))) != 0U) {
@@ -1897,9 +2242,17 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_rans(const uint8_t *payload,
         if (blk >= total_blocks) {
             return false;
         }
-#ifdef __AVX2__
-        if ((bi + 1U) < k && blk * 10U + 16U <= plane_len) {
+#if ZCVID_HAVE_AVX2
+        if (use_avx2 && (bi + 1U) < k && blk * 10U + 16U <= plane_len) {
             zcrudp_zcvid_apply_block_avx2(canvas + blk * 10U,
+                                            delta_buf ? delta_buf + blk * 10U : NULL,
+                                            cfg, trits + bi * 10U);
+            blk++;
+            continue;
+        }
+#elif ZCVID_HAVE_NEON
+        if (use_neon && (bi + 1U) < k && blk * 10U + 16U <= plane_len) {
+            zcrudp_zcvid_apply_block_neon(canvas + blk * 10U,
                                             delta_buf ? delta_buf + blk * 10U : NULL,
                                             cfg, trits + bi * 10U);
             blk++;
@@ -2380,8 +2733,20 @@ static inline void zcrudp_zcvid_rgba_to_planar(const uint8_t * ZCRUDP_RESTRICT r
     uint8_t * ZCRUDP_RESTRICT r_dst = planar_rgb;
     uint8_t * ZCRUDP_RESTRICT g_dst = planar_rgb + num_pixels;
     uint8_t * ZCRUDP_RESTRICT b_dst = planar_rgb + num_pixels * 2U;
+    size_t i = 0U;
 
-    for (size_t i = 0; i < num_pixels; i++) {
+#if ZCVID_HAVE_NEON
+    if (zcvid_cpu_has_neon()) {
+        for (; i + 16U <= num_pixels; i += 16U) {
+            uint8x16x4_t px = vld4q_u8(rgba + i * 4U);
+            vst1q_u8(r_dst + i, px.val[0]);
+            vst1q_u8(g_dst + i, px.val[1]);
+            vst1q_u8(b_dst + i, px.val[2]);
+        }
+    }
+#endif
+
+    for (; i < num_pixels; i++) {
         r_dst[i] = rgba[i * 4U + 0U];
         g_dst[i] = rgba[i * 4U + 1U];
         b_dst[i] = rgba[i * 4U + 2U];
@@ -2397,8 +2762,23 @@ static inline void zcrudp_zcvid_planar_to_rgba(const uint8_t * ZCRUDP_RESTRICT p
     const uint8_t * ZCRUDP_RESTRICT r_src = planar_rgb;
     const uint8_t * ZCRUDP_RESTRICT g_src = planar_rgb + num_pixels;
     const uint8_t * ZCRUDP_RESTRICT b_src = planar_rgb + num_pixels * 2U;
+    size_t i = 0U;
 
-    for (size_t i = 0; i < num_pixels; i++) {
+#if ZCVID_HAVE_NEON
+    if (zcvid_cpu_has_neon()) {
+        const uint8x16_t a255 = vdupq_n_u8(255U);
+        for (; i + 16U <= num_pixels; i += 16U) {
+            uint8x16x4_t px;
+            px.val[0] = vld1q_u8(r_src + i);
+            px.val[1] = vld1q_u8(g_src + i);
+            px.val[2] = vld1q_u8(b_src + i);
+            px.val[3] = a255;
+            vst4q_u8(rgba + i * 4U, px);
+        }
+    }
+#endif
+
+    for (; i < num_pixels; i++) {
         rgba[i * 4U + 0U] = r_src[i];
         rgba[i * 4U + 1U] = g_src[i];
         rgba[i * 4U + 2U] = b_src[i];
@@ -2541,33 +2921,66 @@ static inline uint32_t zcrudp_zcvid_tile_sad(const uint8_t * ZCRUDP_RESTRICT src
                                                  uint16_t height,
                                                  int x0, int y0, int x1, int y1,
                                                  int dx, int dy) {
-#ifdef __AVX2__
     if (x0 - dx >= 0 && x1 - dx <= (int)width &&
         y0 - dy >= 0 && y1 - dy <= (int)height &&
         (x1 - x0) >= 32) {
         uint64_t sad = 0U;
         uint32_t cnt = (uint32_t)((x1 - x0) * (y1 - y0));
-        __m256i acc = _mm256_setzero_si256();
+#if ZCVID_HAVE_AVX2
+        if (zcvid_cpu_has_avx2()) {
+            __m256i acc = _mm256_setzero_si256();
+            for (int y = y0; y < y1; y++) {
+                const uint8_t *sp = src + (size_t)y * width + (size_t)x0;
+                const uint8_t *rp = ref + (size_t)(y - dy) * width + (size_t)(x0 - dx);
+                int x = x0;
+                for (; x + 32 <= x1; x += 32, sp += 32, rp += 32) {
+                    __m256i vs = _mm256_loadu_si256((const __m256i *)sp);
+                    __m256i vr = _mm256_loadu_si256((const __m256i *)rp);
+                    acc = _mm256_add_epi64(acc, _mm256_sad_epu8(vs, vr));
+                }
+                for (; x < x1; x++, sp++, rp++) {
+                    int d = (int)*sp - (int)*rp;
+                    sad += (uint64_t)(d < 0 ? -d : d);
+                }
+            }
+            uint64_t lanes[4];
+            _mm256_storeu_si256((__m256i *)lanes, acc);
+            sad += lanes[0] + lanes[1] + lanes[2] + lanes[3];
+            return (cnt > 0U) ? (uint32_t)((sad * 256ULL) / cnt) : UINT32_MAX;
+        }
+#elif ZCVID_HAVE_NEON
+        if (zcvid_cpu_has_neon()) {
+            uint32x4_t acc = vdupq_n_u32(0U);
+            for (int y = y0; y < y1; y++) {
+                const uint8_t *sp = src + (size_t)y * width + (size_t)x0;
+                const uint8_t *rp = ref + (size_t)(y - dy) * width + (size_t)(x0 - dx);
+                int x = x0;
+                for (; x + 16 <= x1; x += 16, sp += 16, rp += 16) {
+                    uint8x16_t ad = vabdq_u8(vld1q_u8(sp), vld1q_u8(rp));
+                    acc = vpadalq_u16(acc, vpaddlq_u8(ad));
+                }
+                for (; x < x1; x++, sp++, rp++) {
+                    int d = (int)*sp - (int)*rp;
+                    sad += (uint64_t)(d < 0 ? -d : d);
+                }
+            }
+            uint32_t lanes[4];
+            vst1q_u32(lanes, acc);
+            sad += (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
+            return (cnt > 0U) ? (uint32_t)((sad * 256ULL) / cnt) : UINT32_MAX;
+        }
+#endif
         for (int y = y0; y < y1; y++) {
             const uint8_t *sp = src + (size_t)y * width + (size_t)x0;
             const uint8_t *rp = ref + (size_t)(y - dy) * width + (size_t)(x0 - dx);
-            int x = x0;
-            for (; x + 32 <= x1; x += 32, sp += 32, rp += 32) {
-                __m256i vs = _mm256_loadu_si256((const __m256i *)sp);
-                __m256i vr = _mm256_loadu_si256((const __m256i *)rp);
-                acc = _mm256_add_epi64(acc, _mm256_sad_epu8(vs, vr));
-            }
-            for (; x < x1; x++, sp++, rp++) {
+            for (int x = x0; x < x1; x++, sp++, rp++) {
                 int d = (int)*sp - (int)*rp;
                 sad += (uint64_t)(d < 0 ? -d : d);
             }
         }
-        uint64_t lanes[4];
-        _mm256_storeu_si256((__m256i *)lanes, acc);
-        sad += lanes[0] + lanes[1] + lanes[2] + lanes[3];
         return (cnt > 0U) ? (uint32_t)((sad * 256ULL) / cnt) : UINT32_MAX;
     }
-#endif
+
     uint32_t sad = 0;
     uint32_t cnt = 0;
     for (int y = y0; y < y1; y += 2) {
@@ -2593,75 +3006,191 @@ static inline uint32_t zcrudp_zcvid_tile_sad_pyramid(const uint8_t * ZCRUDP_REST
                                                          int x0, int y0, int x1, int y1,
                                                          int dx, int dy,
                                                          int level) {
-#ifdef __AVX2__
     if (x0 - dx >= 0 && x1 - dx <= (int)width &&
         y0 - dy >= 0 && y1 - dy <= (int)height &&
         (x1 - x0) >= 32) {
         if (level >= 4 && (y1 - y0) >= 4) {
             uint64_t sad = 0U;
             uint32_t cnt = 0U;
-            const __m256i ones8  = _mm256_set1_epi8(1);
-            const __m256i ones16 = _mm256_set1_epi16(1);
-            __m256i acc = _mm256_setzero_si256();
+#if ZCVID_HAVE_AVX2
+            if (zcvid_cpu_has_avx2()) {
+                const __m256i ones8  = _mm256_set1_epi8(1);
+                const __m256i ones16 = _mm256_set1_epi16(1);
+                __m256i acc = _mm256_setzero_si256();
+                for (int y = y0; y + 4 <= y1; y += 4) {
+                    const uint8_t *sp = src + (size_t)y * width + (size_t)x0;
+                    const uint8_t *rp = ref + (size_t)(y - dy) * width + (size_t)(x0 - dx);
+                    for (int x = x0; x + 32 <= x1; x += 32, sp += 32, rp += 32) {
+                        __m256i s01 = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)sp),
+                                                      _mm256_loadu_si256((const __m256i *)(sp + width)));
+                        __m256i s23 = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)(sp + (size_t)width * 2U)),
+                                                      _mm256_loadu_si256((const __m256i *)(sp + (size_t)width * 3U)));
+                        __m256i s4  = _mm256_avg_epu8(s01, s23);
+                        __m256i r01 = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)rp),
+                                                      _mm256_loadu_si256((const __m256i *)(rp + width)));
+                        __m256i r23 = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)(rp + (size_t)width * 2U)),
+                                                      _mm256_loadu_si256((const __m256i *)(rp + (size_t)width * 3U)));
+                        __m256i r4  = _mm256_avg_epu8(r01, r23);
+                        __m256i sh2 = _mm256_srli_epi16(_mm256_maddubs_epi16(s4, ones8), 1);
+                        __m256i rh2 = _mm256_srli_epi16(_mm256_maddubs_epi16(r4, ones8), 1);
+                        __m256i sh4 = _mm256_srli_epi32(_mm256_madd_epi16(sh2, ones16), 1);
+                        __m256i rh4 = _mm256_srli_epi32(_mm256_madd_epi16(rh2, ones16), 1);
+                        acc = _mm256_add_epi32(acc, _mm256_abs_epi32(_mm256_sub_epi32(sh4, rh4)));
+                        cnt += 8U;
+                    }
+                }
+                if (cnt > 0U) {
+                    uint32_t lanes[8];
+                    _mm256_storeu_si256((__m256i *)lanes, acc);
+                    for (int l = 0; l < 8; l++) sad += lanes[l];
+                    return (uint32_t)((sad * 256ULL) / cnt);
+                }
+                return zcrudp_zcvid_tile_sad(src, ref, width, height, x0, y0, x1, y1, dx, dy);
+            }
+#elif ZCVID_HAVE_NEON
+            if (zcvid_cpu_has_neon()) {
+                uint32x4_t acc = vdupq_n_u32(0U);
+                for (int y = y0; y + 4 <= y1; y += 4) {
+                    const uint8_t *sp = src + (size_t)y * width + (size_t)x0;
+                    const uint8_t *rp = ref + (size_t)(y - dy) * width + (size_t)(x0 - dx);
+                    for (int x = x0; x + 32 <= x1; x += 32, sp += 32, rp += 32) {
+                        for (size_t h = 0U; h < 32U; h += 16U) {
+                            uint8x16_t s01 = vrhaddq_u8(vld1q_u8(sp + h), vld1q_u8(sp + width + h));
+                            uint8x16_t s23 = vrhaddq_u8(vld1q_u8(sp + (size_t)width * 2U + h),
+                                                        vld1q_u8(sp + (size_t)width * 3U + h));
+                            uint8x16_t s4  = vrhaddq_u8(s01, s23);
+                            uint8x16_t r01 = vrhaddq_u8(vld1q_u8(rp + h), vld1q_u8(rp + width + h));
+                            uint8x16_t r23 = vrhaddq_u8(vld1q_u8(rp + (size_t)width * 2U + h),
+                                                        vld1q_u8(rp + (size_t)width * 3U + h));
+                            uint8x16_t r4  = vrhaddq_u8(r01, r23);
+                            uint16x8_t sh2 = vshrq_n_u16(vpaddlq_u8(s4), 1);
+                            uint16x8_t rh2 = vshrq_n_u16(vpaddlq_u8(r4), 1);
+                            uint32x4_t sh4 = vshrq_n_u32(vpaddlq_u16(sh2), 1);
+                            uint32x4_t rh4 = vshrq_n_u32(vpaddlq_u16(rh2), 1);
+                            acc = vaddq_u32(acc, vabdq_u32(sh4, rh4));
+                        }
+                        cnt += 8U;
+                    }
+                }
+                if (cnt > 0U) {
+                    uint32_t lanes[4];
+                    vst1q_u32(lanes, acc);
+                    sad = (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
+                    return (uint32_t)((sad * 256ULL) / cnt);
+                }
+                return zcrudp_zcvid_tile_sad(src, ref, width, height, x0, y0, x1, y1, dx, dy);
+            }
+#endif
             for (int y = y0; y + 4 <= y1; y += 4) {
                 const uint8_t *sp = src + (size_t)y * width + (size_t)x0;
                 const uint8_t *rp = ref + (size_t)(y - dy) * width + (size_t)(x0 - dx);
                 for (int x = x0; x + 32 <= x1; x += 32, sp += 32, rp += 32) {
-                    __m256i s01 = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)sp),
-                                                  _mm256_loadu_si256((const __m256i *)(sp + width)));
-                    __m256i s23 = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)(sp + (size_t)width * 2U)),
-                                                  _mm256_loadu_si256((const __m256i *)(sp + (size_t)width * 3U)));
-                    __m256i s4  = _mm256_avg_epu8(s01, s23);
-                    __m256i r01 = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)rp),
-                                                  _mm256_loadu_si256((const __m256i *)(rp + width)));
-                    __m256i r23 = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)(rp + (size_t)width * 2U)),
-                                                  _mm256_loadu_si256((const __m256i *)(rp + (size_t)width * 3U)));
-                    __m256i r4  = _mm256_avg_epu8(r01, r23);
-                    __m256i sh2 = _mm256_srli_epi16(_mm256_maddubs_epi16(s4, ones8), 1);
-                    __m256i rh2 = _mm256_srli_epi16(_mm256_maddubs_epi16(r4, ones8), 1);
-                    __m256i sh4 = _mm256_srli_epi32(_mm256_madd_epi16(sh2, ones16), 1);
-                    __m256i rh4 = _mm256_srli_epi32(_mm256_madd_epi16(rh2, ones16), 1);
-                    acc = _mm256_add_epi32(acc, _mm256_abs_epi32(_mm256_sub_epi32(sh4, rh4)));
+                    for (size_t g = 0U; g < 8U; g++) {
+                        uint32_t sh2[2], rh2[2];
+                        for (size_t p = 0U; p < 2U; p++) {
+                            size_t c0 = g * 4U + p * 2U;
+                            size_t c1 = c0 + 1U;
+                            uint32_t s4_0 = (((sp[c0] + sp[width + c0] + 1U) >> 1) +
+                                             ((sp[(size_t)width * 2U + c0] + sp[(size_t)width * 3U + c0] + 1U) >> 1) + 1U) >> 1;
+                            uint32_t s4_1 = (((sp[c1] + sp[width + c1] + 1U) >> 1) +
+                                             ((sp[(size_t)width * 2U + c1] + sp[(size_t)width * 3U + c1] + 1U) >> 1) + 1U) >> 1;
+                            uint32_t r4_0 = (((rp[c0] + rp[width + c0] + 1U) >> 1) +
+                                             ((rp[(size_t)width * 2U + c0] + rp[(size_t)width * 3U + c0] + 1U) >> 1) + 1U) >> 1;
+                            uint32_t r4_1 = (((rp[c1] + rp[width + c1] + 1U) >> 1) +
+                                             ((rp[(size_t)width * 2U + c1] + rp[(size_t)width * 3U + c1] + 1U) >> 1) + 1U) >> 1;
+                            sh2[p] = (s4_0 + s4_1) >> 1;
+                            rh2[p] = (r4_0 + r4_1) >> 1;
+                        }
+                        uint32_t sh4 = (sh2[0] + sh2[1]) >> 1;
+                        uint32_t rh4 = (rh2[0] + rh2[1]) >> 1;
+                        sad += (uint64_t)(sh4 > rh4 ? sh4 - rh4 : rh4 - sh4);
+                    }
                     cnt += 8U;
                 }
             }
             if (cnt > 0U) {
-                uint32_t lanes[8];
-                _mm256_storeu_si256((__m256i *)lanes, acc);
-                for (int l = 0; l < 8; l++) sad += lanes[l];
                 return (uint32_t)((sad * 256ULL) / cnt);
             }
         } else if (level >= 2 && (y1 - y0) >= 2) {
             uint64_t sad = 0U;
             uint32_t cnt = 0U;
-            const __m256i ones8 = _mm256_set1_epi8(1);
-            __m256i acc = _mm256_setzero_si256();
+#if ZCVID_HAVE_AVX2
+            if (zcvid_cpu_has_avx2()) {
+                const __m256i ones8 = _mm256_set1_epi8(1);
+                __m256i acc = _mm256_setzero_si256();
+                for (int y = y0; y + 2 <= y1; y += 2) {
+                    const uint8_t *sp = src + (size_t)y * width + (size_t)x0;
+                    const uint8_t *rp = ref + (size_t)(y - dy) * width + (size_t)(x0 - dx);
+                    for (int x = x0; x + 32 <= x1; x += 32, sp += 32, rp += 32) {
+                        __m256i s2  = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)sp),
+                                                      _mm256_loadu_si256((const __m256i *)(sp + width)));
+                        __m256i r2  = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)rp),
+                                                      _mm256_loadu_si256((const __m256i *)(rp + width)));
+                        __m256i sh2 = _mm256_srli_epi16(_mm256_maddubs_epi16(s2, ones8), 1);
+                        __m256i rh2 = _mm256_srli_epi16(_mm256_maddubs_epi16(r2, ones8), 1);
+                        __m256i df  = _mm256_abs_epi16(_mm256_sub_epi16(sh2, rh2));
+                        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(df, _mm256_set1_epi16(1)));
+                        cnt += 16U;
+                    }
+                }
+                if (cnt > 0U) {
+                    uint32_t lanes[8];
+                    _mm256_storeu_si256((__m256i *)lanes, acc);
+                    for (int l = 0; l < 8; l++) sad += lanes[l];
+                    return (uint32_t)((sad * 256ULL) / cnt);
+                }
+                return zcrudp_zcvid_tile_sad(src, ref, width, height, x0, y0, x1, y1, dx, dy);
+            }
+#elif ZCVID_HAVE_NEON
+            if (zcvid_cpu_has_neon()) {
+                uint32x4_t acc = vdupq_n_u32(0U);
+                for (int y = y0; y + 2 <= y1; y += 2) {
+                    const uint8_t *sp = src + (size_t)y * width + (size_t)x0;
+                    const uint8_t *rp = ref + (size_t)(y - dy) * width + (size_t)(x0 - dx);
+                    for (int x = x0; x + 32 <= x1; x += 32, sp += 32, rp += 32) {
+                        for (size_t h = 0U; h < 32U; h += 16U) {
+                            uint8x16_t s2  = vrhaddq_u8(vld1q_u8(sp + h), vld1q_u8(sp + width + h));
+                            uint8x16_t r2  = vrhaddq_u8(vld1q_u8(rp + h), vld1q_u8(rp + width + h));
+                            uint16x8_t sh2 = vshrq_n_u16(vpaddlq_u8(s2), 1);
+                            uint16x8_t rh2 = vshrq_n_u16(vpaddlq_u8(r2), 1);
+                            acc = vpadalq_u16(acc, vabdq_u16(sh2, rh2));
+                        }
+                        cnt += 16U;
+                    }
+                }
+                if (cnt > 0U) {
+                    uint32_t lanes[4];
+                    vst1q_u32(lanes, acc);
+                    sad = (uint64_t)lanes[0] + lanes[1] + lanes[2] + lanes[3];
+                    return (uint32_t)((sad * 256ULL) / cnt);
+                }
+                return zcrudp_zcvid_tile_sad(src, ref, width, height, x0, y0, x1, y1, dx, dy);
+            }
+#endif
             for (int y = y0; y + 2 <= y1; y += 2) {
                 const uint8_t *sp = src + (size_t)y * width + (size_t)x0;
                 const uint8_t *rp = ref + (size_t)(y - dy) * width + (size_t)(x0 - dx);
                 for (int x = x0; x + 32 <= x1; x += 32, sp += 32, rp += 32) {
-                    __m256i s2  = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)sp),
-                                                  _mm256_loadu_si256((const __m256i *)(sp + width)));
-                    __m256i r2  = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)rp),
-                                                  _mm256_loadu_si256((const __m256i *)(rp + width)));
-                    __m256i sh2 = _mm256_srli_epi16(_mm256_maddubs_epi16(s2, ones8), 1);
-                    __m256i rh2 = _mm256_srli_epi16(_mm256_maddubs_epi16(r2, ones8), 1);
-                    __m256i df  = _mm256_abs_epi16(_mm256_sub_epi16(sh2, rh2));
-                    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(df, _mm256_set1_epi16(1)));
+                    for (size_t g = 0U; g < 16U; g++) {
+                        size_t c0 = g * 2U;
+                        size_t c1 = c0 + 1U;
+                        uint32_t s2_0 = (sp[c0] + sp[width + c0] + 1U) >> 1;
+                        uint32_t s2_1 = (sp[c1] + sp[width + c1] + 1U) >> 1;
+                        uint32_t r2_0 = (rp[c0] + rp[width + c0] + 1U) >> 1;
+                        uint32_t r2_1 = (rp[c1] + rp[width + c1] + 1U) >> 1;
+                        uint32_t sh2 = (s2_0 + s2_1) >> 1;
+                        uint32_t rh2 = (r2_0 + r2_1) >> 1;
+                        sad += (uint64_t)(sh2 > rh2 ? sh2 - rh2 : rh2 - sh2);
+                    }
                     cnt += 16U;
                 }
             }
             if (cnt > 0U) {
-                uint32_t lanes[8];
-                _mm256_storeu_si256((__m256i *)lanes, acc);
-                for (int l = 0; l < 8; l++) sad += lanes[l];
                 return (uint32_t)((sad * 256ULL) / cnt);
             }
         }
     }
-#else
     (void)level;
-#endif
     return zcrudp_zcvid_tile_sad(src, ref, width, height, x0, y0, x1, y1, dx, dy);
 }
 

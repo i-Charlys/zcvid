@@ -52,15 +52,13 @@ typedef struct {
 } zcvid_gpu_dec_state_t;
 
 static inline int32_t zcvid_dec_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
-  return (v < lo) ? lo : ((v > hi) ? hi : v);
+  v = (v < lo) ? lo : v;
+  return (v > hi) ? hi : v;
 }
 
 static inline uint32_t zcvid_dec_tq_class(uint32_t r) {
-  uint32_t i = r >> 2;
-  uint32_t j = r & 3u;
-  if (((i | j) & 1u) == 0u) return 0u;
-  if ((i & j & 1u) != 0u) return 1u;
-  return 2u;
+  uint32_t p = ((r >> 2) & 1u) + (r & 1u);
+  return ((p & 1u) << 1) | (p >> 1);
 }
 
 static inline int32_t zcvid_dec_tq_dequant(int32_t level, uint32_t r, uint32_t qp) {
@@ -225,10 +223,17 @@ static inline uint32_t zcvid_dec_ref_word_at(const zcvid_gpu_dec_state_t *st,
 }
 
 static inline void zcvid_dec_taps_q(int32_t f, int32_t t[4]) {
-  if (f == 1)      { t[0] = -4; t[1] = 54; t[2] = 16; t[3] = -2; }
-  else if (f == 2) { t[0] = -4; t[1] = 36; t[2] = 36; t[3] = -4; }
-  else if (f == 3) { t[0] = -2; t[1] = 16; t[2] = 54; t[3] = -4; }
-  else             { t[0] =  0; t[1] = 64; t[2] =  0; t[3] =  0; }
+  static const int32_t TAPS[4][4] = {
+    {  0, 64,  0,  0 },
+    { -4, 54, 16, -2 },
+    { -4, 36, 36, -4 },
+    { -2, 16, 54, -4 }
+  };
+  uint32_t idx = (uint32_t)f & 3u;
+  t[0] = TAPS[idx][0];
+  t[1] = TAPS[idx][1];
+  t[2] = TAPS[idx][2];
+  t[3] = TAPS[idx][3];
 }
 
 static inline uint32_t zcvid_dec_fetch_ref_q(const zcvid_gpu_dec_state_t *st,
@@ -236,9 +241,9 @@ static inline uint32_t zcvid_dec_fetch_ref_q(const zcvid_gpu_dec_state_t *st,
                                              zcvid_mv_t mvq) {
   int32_t sxq = (int32_t)px * 4 - mvq.x;
   int32_t syq = (int32_t)py * 4 - mvq.y;
-  /* Arithmetic floor division by 4 (matches HLSL >> 2 on signed int). */
-  int32_t ix = (sxq >= 0) ? (sxq >> 2) : -(((-sxq) + 3) >> 2);
-  int32_t iy = (syq >= 0) ? (syq >> 2) : -(((-syq) + 3) >> 2);
+  /* UB-free arithmetic floor division by 4 (matches HLSL >> 2 on signed int). */
+  int32_t ix = (int32_t)(((uint32_t)sxq >> 2) | ((sxq < 0) ? 0xC0000000u : 0u));
+  int32_t iy = (int32_t)(((uint32_t)syq >> 2) | ((syq < 0) ? 0xC0000000u : 0u));
   int32_t fx = sxq - ix * 4;
   int32_t fy = syq - iy * 4;
   uint32_t w00 = zcvid_dec_ref_word_at(st, ix, iy);
@@ -318,7 +323,7 @@ static inline void zcvid_dec_apply_trit(zcvid_gpu_dec_state_t *st,
 
 static inline int zcvid_gpu_dec_init(zcvid_gpu_dec_state_t *st,
                                      uint32_t width, uint32_t height) {
-  if (!st || width == 0u || height == 0u) return -1;
+  if (!st || width == 0u || height == 0u || width > 65535u || height > 65535u) return -1;
   memset(st, 0, sizeof(*st));
   size_t num_px = (size_t)width * (size_t)height;
   uint32_t bw = (width + 3u) >> 2;
@@ -376,7 +381,10 @@ static inline int zcvid_gpu_dec_decode_frame(zcvid_gpu_dec_state_t *st,
                                              const zcvid_mv_t *tile_mvs,
                                              const uint32_t *records,
                                              uint32_t record_words) {
-  if (!st || !p || !st->prev_yuvd || st->width != p->width || st->height != p->height) {
+  if (!st || !p || !st->prev_yuvd || !st->cur_yuvd || !st->coef || !st->tflag ||
+      st->width == 0u || st->height == 0u || st->width > 65535u || st->height > 65535u ||
+      st->width != p->width || st->height != p->height ||
+      (record_words > 0u && !records)) {
     return -1;
   }
   static const uint32_t TQ_ZZ[16] = {
@@ -671,9 +679,11 @@ static inline int zcvid_gpu_dec_decode_frame(zcvid_gpu_dec_state_t *st,
           int32_t lv = L[ly], rv = R[ly];
           for (uint32_t lx = 0u; lx < 8u; ++lx) {
             int32_t tv = T[lx], bv = B[lx];
-            int32_t dh = lv - rv; if (dh < 0) dh = -dh; dh += 2;
+            int32_t dhs = lv - rv;
+            int32_t dh = ((dhs < 0) ? -dhs : dhs) + 2;
             int32_t wv = dh * dh;
-            int32_t dv = tv - bv; if (dv < 0) dv = -dv; dv += 2;
+            int32_t dvs = tv - bv;
+            int32_t dv = ((dvs < 0) ? -dvs : dvs) + 2;
             int32_t wh = dv * dv;
             int32_t pv = (int32_t)(7u - ly) * tv + (int32_t)(ly + 1u) * bv;
             int32_t ph = (int32_t)(7u - lx) * lv + (int32_t)(lx + 1u) * rv;
@@ -738,19 +748,23 @@ static inline void zcvid_gpu_dec_to_rgba(const zcvid_gpu_dec_state_t *st,
             if (hi_qp && ok_in[k]) {
               int32_t p1 = (int32_t)(st->prev_yuvd[(uint32_t)((int32_t)idx - n_off[k])] & 0xFFu);
               int32_t q1 = (int32_t)(st->prev_yuvd[(uint32_t)((int32_t)idx + 2 * n_off[k])] & 0xFFu);
-              int32_t dp = yc - p1; if (dp < 0) dp = -dp;
-              int32_t dq = yn - q1; if (dq < 0) dq = -dq;
-              if (dp <= beta && dq <= beta) {
-                lim = (int32_t)p->post_thr;
-                smooth_side = 1;
-              }
+              int32_t dp_raw = yc - p1;
+              int32_t dp = (dp_raw < 0) ? -dp_raw : dp_raw;
+              int32_t dq_raw = yn - q1;
+              int32_t dq = (dq_raw < 0) ? -dq_raw : dq_raw;
+              int side_ok = (dp <= beta && dq <= beta);
+              lim = side_ok ? (int32_t)p->post_thr : lim;
+              smooth_side = side_ok;
             }
-            if ((d < 0 ? -d : d) <= lim) adj += d / 4;
+            int32_t abs_d = (d < 0) ? -d : d;
+            adj += (abs_d <= lim) ? (d / 4) : 0;
             if (smooth_side) {
               int32_t dcb = (int32_t)((wn >> 8) & 0xFFu) - cbc;
               int32_t dcr = (int32_t)((wn >> 16) & 0xFFu) - crc;
-              if ((dcb < 0 ? -dcb : dcb) <= c_thr) adj_cb += dcb / 4;
-              if ((dcr < 0 ? -dcr : dcr) <= c_thr) adj_cr += dcr / 4;
+              int32_t adcb = (dcb < 0) ? -dcb : dcb;
+              int32_t adcr = (dcr < 0) ? -dcr : dcr;
+              adj_cb += (adcb <= c_thr) ? (dcb / 4) : 0;
+              adj_cr += (adcr <= c_thr) ? (dcr / 4) : 0;
             }
           }
         }

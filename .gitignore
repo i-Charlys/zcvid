@@ -1,4 +1,5 @@
 build/
+build_scalar/
 tests/test_zcvid_packing
 tests/test_zcvid_packing_san
 tests/test_zcvid_codec

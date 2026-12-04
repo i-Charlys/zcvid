@@ -316,18 +316,13 @@ static inline uint8_t zcrudp_leaky_integrator_step_ex(uint8_t prev_y,
                                                       uint8_t delta,
                                                       uint16_t gamma_q8,
                                                       uint8_t neutral_y) {
-    int32_t decayed_val;
-    if (gamma_q8 >= 256U) {
-        decayed_val = (int32_t)prev_y;
-    } else {
-        int32_t diff = (int32_t)prev_y - (int32_t)neutral_y;
-        decayed_val = (int32_t)neutral_y + (diff * (int32_t)gamma_q8) / 256;
-    }
-    int32_t new_val = decayed_val + ((int32_t)trit * (int32_t)delta);
-
-    if (new_val < 0) return 0;
-    if (new_val > 255) return 255;
-    return (uint8_t)new_val;
+    int32_t diff = (int32_t)prev_y - (int32_t)neutral_y;
+    int32_t decayed = (int32_t)neutral_y + (diff * (int32_t)gamma_q8) / 256;
+    int32_t decayed_val = (gamma_q8 >= 256U) ? (int32_t)prev_y : decayed;
+    int32_t v = decayed_val + ((int32_t)trit * (int32_t)delta);
+    v = (v < 0) ? 0 : v;
+    v = (v > 255) ? 255 : v;
+    return (uint8_t)v;
 }
 
 static inline uint8_t zcrudp_leaky_integrator_step(uint8_t prev_y,
@@ -366,9 +361,8 @@ static inline zcrudp_trit_t zcrudp_quantize_trit(uint8_t current_y,
                                                 uint8_t ref_y,
                                                 uint8_t threshold) {
     int32_t err = (int32_t)current_y - (int32_t)ref_y;
-    if (err > (int32_t)threshold) return 1;
-    if (err < -(int32_t)threshold) return -1;
-    return 0;
+    int32_t thr = (int32_t)threshold;
+    return (zcrudp_trit_t)((err > thr) - (err < -thr));
 }
 
 /**

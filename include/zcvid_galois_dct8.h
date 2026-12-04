@@ -27,9 +27,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
+#include "zcvid_simd.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -813,7 +811,7 @@ static inline void zcvid_galois_idct8_2d_exact_scalar(const int32_t in[64], int3
     }
 }
 
-#if defined(__AVX2__)
+#if ZCVID_HAVE_AVX2
 /* Range check [-511, 511] across all 64 int32 entries without abs(INT32_MIN) UB */
 static inline bool zc_g2d_all_in_range511_avx2(const int32_t in[64]) {
     const __m256i vhi = _mm256_set1_epi32(511);
@@ -1120,22 +1118,349 @@ static inline void zcvid_galois_idct8_2d_exact_avx2(const int32_t in[64], int32_
     _mm256_storeu_si256((__m256i *)(void *)(out + 24), _mm256_add_epi32(e3, m7));
     _mm256_storeu_si256((__m256i *)(void *)(out + 32), _mm256_sub_epi32(e3, m7));
 }
+#elif ZCVID_HAVE_NEON
+static inline bool zc_g2d_all_in_range511_neon(const int32_t in[64]) {
+    const int32x4_t vhi = vdupq_n_s32(511);
+    const int32x4_t vlo = vdupq_n_s32(-511);
+    uint32x4_t bad = vdupq_n_u32(0U);
+    for (int i = 0; i < 64; i += 4) {
+        int32x4_t v = vld1q_s32(in + i);
+        bad = vorrq_u32(bad, vorrq_u32(vcgtq_s32(v, vhi), vcltq_s32(v, vlo)));
+    }
+    uint64x2_t b64 = vreinterpretq_u64_u32(bad);
+    return (vgetq_lane_u64(b64, 0) | vgetq_lane_u64(b64, 1)) == 0ULL;
+}
+
+static inline void zc_g2d_poly4_neg_mul9_4x_neon(
+    int32x4_t a0, int32x4_t a1, int32x4_t a2, int32x4_t a3,
+    int32x4_t b0, int32x4_t b1, int32x4_t b2, int32x4_t b3,
+    int32x4_t *r0, int32x4_t *r1, int32x4_t *r2, int32x4_t *r3) {
+    int32x4_t m0 = vmulq_s32(a0, b0);
+    int32x4_t m1 = vmulq_s32(a1, b1);
+    int32x4_t m2 = vmulq_s32(vaddq_s32(a0, a1), vaddq_s32(b0, b1));
+    int32x4_t m3 = vmulq_s32(a2, b2);
+    int32x4_t m4 = vmulq_s32(a3, b3);
+    int32x4_t m5 = vmulq_s32(vaddq_s32(a2, a3), vaddq_s32(b2, b3));
+    int32x4_t sa0 = vaddq_s32(a0, a2), sa1 = vaddq_s32(a1, a3);
+    int32x4_t sb0 = vaddq_s32(b0, b2), sb1 = vaddq_s32(b1, b3);
+    int32x4_t m6 = vmulq_s32(sa0, sb0);
+    int32x4_t m7 = vmulq_s32(sa1, sb1);
+    int32x4_t m8 = vmulq_s32(vaddq_s32(sa0, sa1), vaddq_s32(sb0, sb1));
+
+    int32x4_t p1 = vsubq_s32(vsubq_s32(m2, m0), m1);
+    int32x4_t p5 = vsubq_s32(vsubq_s32(m5, m3), m4);
+    int32x4_t p2 = vsubq_s32(vsubq_s32(vaddq_s32(m1, m6), m0), m3);
+    int32x4_t p4 = vsubq_s32(vsubq_s32(vaddq_s32(m3, m7), m1), m4);
+    int32x4_t p3 = vsubq_s32(vsubq_s32(vsubq_s32(vsubq_s32(m8, m6), m7), p1), p5);
+
+    *r0 = vsubq_s32(m0, p4);
+    *r1 = vsubq_s32(p1, p5);
+    *r2 = vsubq_s32(p2, m4);
+    *r3 = p3;
+}
+
+static inline void zc_g2d_core_116mul_neon(
+    const int32_t ee[2][2], const int32_t dc_ev[2][2], const int32_t ev_dc[2][2],
+    const int32_t ev_ev[2][2], const int32_t dc_odd[2][4], const int32_t odd_dc[4][2],
+    const int32_t ev_odd[2][4], const int32_t odd_ev[4][2], const int32_t odd_odd[4][4],
+    int32_t out[64]) {
+    static const uint8_t k_dc[2] = {0U, 4U};
+    static const uint8_t k_od[4] = {1U, 3U, 5U, 7U};
+
+    /* 1. DC x DC */
+    out[0 * 8 + 0] = 4096 * ee[0][0];
+    out[0 * 8 + 4] = 4096 * ee[0][1];
+    out[4 * 8 + 0] = 4096 * ee[1][0];
+    out[4 * 8 + 4] = 4096 * ee[1][1];
+
+    /* 2. DC x Even + Even x DC */
+    {
+        const int32_t x0_arr[4] = { dc_ev[0][0], dc_ev[1][0], ev_dc[0][0], ev_dc[0][1] };
+        const int32_t x1_arr[4] = { dc_ev[0][1], dc_ev[1][1], ev_dc[1][0], ev_dc[1][1] };
+        int32x4_t x0 = vshlq_n_s32(vld1q_s32(x0_arr), 6);
+        int32x4_t x1 = vshlq_n_s32(vld1q_s32(x1_arr), 6);
+        int32x4_t p = vmulq_n_s32(vaddq_s32(x0, x1), 36);
+        int32x4_t y0 = vaddq_s32(p, vmulq_n_s32(x0, 47));
+        int32x4_t y1 = vsubq_s32(p, vmulq_n_s32(x1, 119));
+        int32_t a0[4], a1[4];
+        vst1q_s32(a0, y0);
+        vst1q_s32(a1, y1);
+        out[0 * 8 + 2] = a0[0]; out[0 * 8 + 6] = a1[0];
+        out[4 * 8 + 2] = a0[1]; out[4 * 8 + 6] = a1[1];
+        out[2 * 8 + 0] = a0[2]; out[6 * 8 + 0] = a1[2];
+        out[2 * 8 + 4] = a0[3]; out[6 * 8 + 4] = a1[3];
+    }
+
+    /* 3. Even x Even */
+    zc_g2d_even2d_5mul_i32(ev_ev[0][0], ev_ev[0][1], ev_ev[1][0], ev_ev[1][1],
+                           &out[2 * 8 + 2], &out[2 * 8 + 6],
+                           &out[6 * 8 + 2], &out[6 * 8 + 6]);
+
+    /* 4+5. Two 4-lane NEON Karatsuba-9 batches */
+    {
+        int32_t dco00 = 64 * dc_odd[0][0], dco01 = 64 * dc_odd[0][2], dco02 = 64 * dc_odd[0][3], dco03 = 64 * dc_odd[0][1];
+        int32_t dco10 = 64 * dc_odd[1][0], dco11 = 64 * dc_odd[1][2], dco12 = 64 * dc_odd[1][3], dco13 = 64 * dc_odd[1][1];
+        int32_t odc00 = 64 * odd_dc[0][0], odc01 = 64 * odd_dc[2][0], odc02 = 64 * odd_dc[3][0], odc03 = 64 * odd_dc[1][0];
+        int32_t odc10 = 64 * odd_dc[0][1], odc11 = 64 * odd_dc[2][1], odc12 = 64 * odd_dc[3][1], odc13 = 64 * odd_dc[1][1];
+
+        int32_t eop0 = ev_odd[0][0] + ev_odd[1][3], eop1 = ev_odd[0][2] + ev_odd[1][1];
+        int32_t eop2 = ev_odd[0][3] - ev_odd[1][0], eop3 = ev_odd[0][1] - ev_odd[1][2];
+        int32_t eom0 = ev_odd[0][0] - ev_odd[1][3], eom1 = ev_odd[0][2] - ev_odd[1][1];
+        int32_t eom2 = ev_odd[0][3] + ev_odd[1][0], eom3 = ev_odd[0][1] + ev_odd[1][2];
+
+        int32_t oep0 = odd_ev[0][0] + odd_ev[3][1], oep1 = odd_ev[2][0] + odd_ev[1][1];
+        int32_t oep2 = odd_ev[3][0] - odd_ev[0][1], oep3 = odd_ev[1][0] - odd_ev[2][1];
+        int32_t oem0 = odd_ev[0][0] - odd_ev[3][1], oem1 = odd_ev[2][0] - odd_ev[1][1];
+        int32_t oem2 = odd_ev[3][0] + odd_ev[0][1], oem3 = odd_ev[1][0] + odd_ev[2][1];
+
+        const int32_t b0_lo[4] = { dco00, dco10, odc00, odc10 };
+        const int32_t b1_lo[4] = { dco01, dco11, odc01, odc11 };
+        const int32_t b2_lo[4] = { dco02, dco12, odc02, odc12 };
+        const int32_t b3_lo[4] = { dco03, dco13, odc03, odc13 };
+        int32x4_t vr0_lo, vr1_lo, vr2_lo, vr3_lo;
+        zc_g2d_poly4_neg_mul9_4x_neon(
+            vdupq_n_s32(89), vdupq_n_s32(-75), vdupq_n_s32(-18), vdupq_n_s32(-50),
+            vld1q_s32(b0_lo), vld1q_s32(b1_lo), vld1q_s32(b2_lo), vld1q_s32(b3_lo),
+            &vr0_lo, &vr1_lo, &vr2_lo, &vr3_lo);
+
+        const int32_t b0_hi[4] = { eop0, oep0, eom0, oem0 };
+        const int32_t b1_hi[4] = { eop1, oep1, eom1, oem1 };
+        const int32_t b2_hi[4] = { eop2, oep2, eom2, oem2 };
+        const int32_t b3_hi[4] = { eop3, oep3, eom3, oem3 };
+        static const int32_t a0_hi[4] = {  8035,  8035,  6739,  6739 };
+        static const int32_t a1_hi[4] = { -4425, -4425, -8025, -8025 };
+        static const int32_t a2_hi[4] = {  1710,  1710, -4698, -4698 };
+        static const int32_t a3_hi[4] = { -6850, -6850, -1450, -1450 };
+        int32x4_t vr0_hi, vr1_hi, vr2_hi, vr3_hi;
+        zc_g2d_poly4_neg_mul9_4x_neon(
+            vld1q_s32(a0_hi), vld1q_s32(a1_hi), vld1q_s32(a2_hi), vld1q_s32(a3_hi),
+            vld1q_s32(b0_hi), vld1q_s32(b1_hi), vld1q_s32(b2_hi), vld1q_s32(b3_hi),
+            &vr0_hi, &vr1_hi, &vr2_hi, &vr3_hi);
+
+        int32_t s0[8], s1[8], s2[8], s3[8];
+        vst1q_s32(s0 + 0, vr0_lo); vst1q_s32(s0 + 4, vr0_hi);
+        vst1q_s32(s1 + 0, vr1_lo); vst1q_s32(s1 + 4, vr1_hi);
+        vst1q_s32(s2 + 0, vr2_lo); vst1q_s32(s2 + 4, vr2_hi);
+        vst1q_s32(s3 + 0, vr3_lo); vst1q_s32(s3 + 4, vr3_hi);
+
+        for (int r = 0; r < 2; ++r) {
+            out[k_dc[r] * 8 + 1] = s0[r];
+            out[k_dc[r] * 8 + 3] = -s1[r];
+            out[k_dc[r] * 8 + 5] = -s3[r];
+            out[k_dc[r] * 8 + 7] = -s2[r];
+
+            out[1 * 8 + k_dc[r]] = s0[2 + r];
+            out[3 * 8 + k_dc[r]] = -s1[2 + r];
+            out[5 * 8 + k_dc[r]] = -s3[2 + r];
+            out[7 * 8 + k_dc[r]] = -s2[2 + r];
+        }
+
+        int32_t g00 = (s0[4] + s0[6]) / 2, g01 = (s1[4] + s1[6]) / 2;
+        int32_t g02 = (s2[4] + s2[6]) / 2, g03 = (s3[4] + s3[6]) / 2;
+        int32_t g10 = (s2[4] - s2[6]) / 2, g11 = (s3[4] - s3[6]) / 2;
+        int32_t g12 = (s0[6] - s0[4]) / 2, g13 = (s1[6] - s1[4]) / 2;
+        out[2 * 8 + 1] = g00; out[2 * 8 + 3] = -g01; out[2 * 8 + 5] = -g03; out[2 * 8 + 7] = -g02;
+        out[6 * 8 + 1] = g10; out[6 * 8 + 3] = -g11; out[6 * 8 + 5] = -g13; out[6 * 8 + 7] = -g12;
+
+        g00 = (s0[5] + s0[7]) / 2; g01 = (s1[5] + s1[7]) / 2;
+        g02 = (s2[5] + s2[7]) / 2; g03 = (s3[5] + s3[7]) / 2;
+        g10 = (s2[5] - s2[7]) / 2; g11 = (s3[5] - s3[7]) / 2;
+        g12 = (s0[7] - s0[5]) / 2; g13 = (s1[7] - s1[5]) / 2;
+        out[1 * 8 + 2] = g00; out[3 * 8 + 2] = -g01; out[5 * 8 + 2] = -g03; out[7 * 8 + 2] = -g02;
+        out[1 * 8 + 6] = g10; out[3 * 8 + 6] = -g11; out[5 * 8 + 6] = -g13; out[7 * 8 + 6] = -g12;
+    }
+
+    /* 6. Odd x Odd */
+    {
+        int32_t oo[4][4];
+        zc_g2d_odd2d_27mul_i32(odd_odd, oo);
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                out[k_od[r] * 8 + k_od[c]] = oo[r][c];
+            }
+        }
+    }
+}
+
+static inline void zcvid_galois_dct8_2d_exact_neon(const int32_t in[64], int32_t out[64]) {
+    if (!zc_g2d_all_in_range511_neon(in)) {
+        int64_t o64[64];
+        zcvid_galois_dct8_2d_exact_i64(in, o64);
+        for (uint32_t k = 0U; k < 64U; ++k) out[k] = (int32_t)o64[k];
+        return;
+    }
+
+    int32_t vbuf[8][8];
+    for (int h = 0; h < 2; ++h) {
+        int32_t off = h * 4;
+        int32x4_t r0 = vld1q_s32(in + 0 + off);
+        int32x4_t r1 = vld1q_s32(in + 8 + off);
+        int32x4_t r2 = vld1q_s32(in + 16 + off);
+        int32x4_t r3 = vld1q_s32(in + 24 + off);
+        int32x4_t r4 = vld1q_s32(in + 32 + off);
+        int32x4_t r5 = vld1q_s32(in + 40 + off);
+        int32x4_t r6 = vld1q_s32(in + 48 + off);
+        int32x4_t r7 = vld1q_s32(in + 56 + off);
+
+        int32x4_t ce0 = vaddq_s32(r0, r7), ce1 = vaddq_s32(r1, r6);
+        int32x4_t ce2 = vaddq_s32(r2, r5), ce3 = vaddq_s32(r3, r4);
+        int32x4_t co0 = vsubq_s32(r0, r7), co1 = vsubq_s32(r1, r6);
+        int32x4_t co2 = vsubq_s32(r2, r5), co3 = vsubq_s32(r3, r4);
+
+        int32x4_t cee0 = vaddq_s32(ce0, ce3), cee1 = vaddq_s32(ce1, ce2);
+        int32x4_t ceo0 = vsubq_s32(ce0, ce3), ceo1 = vsubq_s32(ce1, ce2);
+
+        vst1q_s32(vbuf[0] + off, vaddq_s32(cee0, cee1));
+        vst1q_s32(vbuf[4] + off, vsubq_s32(cee0, cee1));
+        vst1q_s32(vbuf[2] + off, ceo0);
+        vst1q_s32(vbuf[6] + off, ceo1);
+        vst1q_s32(vbuf[1] + off, co0);
+        vst1q_s32(vbuf[3] + off, co1);
+        vst1q_s32(vbuf[5] + off, co2);
+        vst1q_s32(vbuf[7] + off, co3);
+    }
+
+    int32_t ee[2][2], dc_ev[2][2], ev_dc[2][2], ev_ev[2][2];
+    int32_t dc_odd[2][4], odd_dc[4][2], ev_odd[2][4], odd_ev[4][2], odd_odd[4][4];
+
+    static const uint8_t k_dc[2] = {0U, 4U};
+    static const uint8_t k_ev[2] = {2U, 6U};
+    static const uint8_t k_od[4] = {1U, 3U, 5U, 7U};
+
+    for (int i = 0; i < 2; ++i) {
+        const int32_t *vr = vbuf[k_dc[i]];
+        int32_t e0 = vr[0] + vr[7], e1 = vr[1] + vr[6], e2 = vr[2] + vr[5], e3 = vr[3] + vr[4];
+        int32_t s0 = e0 + e3, s1 = e1 + e2;
+        ee[i][0] = s0 + s1; ee[i][1] = s0 - s1;
+        dc_ev[i][0] = e0 - e3; dc_ev[i][1] = e1 - e2;
+        dc_odd[i][0] = vr[0] - vr[7]; dc_odd[i][1] = vr[1] - vr[6];
+        dc_odd[i][2] = vr[2] - vr[5]; dc_odd[i][3] = vr[3] - vr[4];
+
+        const int32_t *er = vbuf[k_ev[i]];
+        e0 = er[0] + er[7]; e1 = er[1] + er[6]; e2 = er[2] + er[5]; e3 = er[3] + er[4];
+        s0 = e0 + e3; s1 = e1 + e2;
+        ev_dc[i][0] = s0 + s1; ev_dc[i][1] = s0 - s1;
+        ev_ev[i][0] = e0 - e3; ev_ev[i][1] = e1 - e2;
+        ev_odd[i][0] = er[0] - er[7]; ev_odd[i][1] = er[1] - er[6];
+        ev_odd[i][2] = er[2] - er[5]; ev_odd[i][3] = er[3] - er[4];
+    }
+    for (int i = 0; i < 4; ++i) {
+        const int32_t *orr = vbuf[k_od[i]];
+        int32_t e0 = orr[0] + orr[7], e1 = orr[1] + orr[6], e2 = orr[2] + orr[5], e3 = orr[3] + orr[4];
+        int32_t s0 = e0 + e3, s1 = e1 + e2;
+        odd_dc[i][0] = s0 + s1; odd_dc[i][1] = s0 - s1;
+        odd_ev[i][0] = e0 - e3; odd_ev[i][1] = e1 - e2;
+        odd_odd[i][0] = orr[0] - orr[7]; odd_odd[i][1] = orr[1] - orr[6];
+        odd_odd[i][2] = orr[2] - orr[5]; odd_odd[i][3] = orr[3] - orr[4];
+    }
+
+    zc_g2d_core_116mul_neon(ee, dc_ev, ev_dc, ev_ev, dc_odd, odd_dc, ev_odd, odd_ev, odd_odd, out);
+}
+
+static inline void zcvid_galois_idct8_2d_exact_neon(const int32_t in[64], int32_t out[64]) {
+    if (!zc_g2d_all_in_range511_neon(in)) {
+        int64_t o64[64];
+        zcvid_galois_idct8_2d_exact_i64(in, o64);
+        for (uint32_t k = 0U; k < 64U; ++k) out[k] = (int32_t)o64[k];
+        return;
+    }
+
+    int32_t ee[2][2] = {{in[0 * 8 + 0], in[0 * 8 + 4]},
+                        {in[4 * 8 + 0], in[4 * 8 + 4]}};
+    int32_t dc_ev[2][2] = {{in[0 * 8 + 2], in[0 * 8 + 6]},
+                           {in[4 * 8 + 2], in[4 * 8 + 6]}};
+    int32_t ev_dc[2][2] = {{in[2 * 8 + 0], in[2 * 8 + 4]},
+                           {in[6 * 8 + 0], in[6 * 8 + 4]}};
+    int32_t ev_ev[2][2] = {{in[2 * 8 + 2], in[2 * 8 + 6]},
+                           {in[6 * 8 + 2], in[6 * 8 + 6]}};
+    int32_t dc_odd[2][4] = {{in[0 * 8 + 1], in[0 * 8 + 3], in[0 * 8 + 5], in[0 * 8 + 7]},
+                            {in[4 * 8 + 1], in[4 * 8 + 3], in[4 * 8 + 5], in[4 * 8 + 7]}};
+    int32_t odd_dc[4][2] = {{in[1 * 8 + 0], in[1 * 8 + 4]},
+                            {in[3 * 8 + 0], in[3 * 8 + 4]},
+                            {in[5 * 8 + 0], in[5 * 8 + 4]},
+                            {in[7 * 8 + 0], in[7 * 8 + 4]}};
+    int32_t ev_odd[2][4] = {{in[2 * 8 + 1], in[2 * 8 + 3], in[2 * 8 + 5], in[2 * 8 + 7]},
+                            {in[6 * 8 + 1], in[6 * 8 + 3], in[6 * 8 + 5], in[6 * 8 + 7]}};
+    int32_t odd_ev[4][2] = {{in[1 * 8 + 2], in[1 * 8 + 6]},
+                            {in[3 * 8 + 2], in[3 * 8 + 6]},
+                            {in[5 * 8 + 2], in[5 * 8 + 6]},
+                            {in[7 * 8 + 2], in[7 * 8 + 6]}};
+    static const uint8_t k_od[4] = {1U, 3U, 5U, 7U};
+    int32_t odd_odd[4][4];
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) odd_odd[r][c] = in[k_od[r] * 8 + k_od[c]];
+    }
+
+    int32_t mid[64];
+    zc_g2d_core_116mul_neon(ee, dc_ev, ev_dc, ev_ev, dc_odd, odd_dc, ev_odd, odd_ev, odd_odd, mid);
+
+    int32_t tmp[64];
+    for (int v = 0; v < 8; ++v) {
+        const int32_t *c = mid + v * 8;
+        int32_t s0 = c[0] + c[4], s1 = c[0] - c[4];
+        int32_t e0 = s0 + c[2], e1 = s1 + c[6], e2 = s1 - c[6], e3 = s0 - c[2];
+        int32_t o0 = c[1], o1 = c[3], o2 = c[5], o3 = c[7];
+        tmp[v * 8 + 0] = e0 + o0; tmp[v * 8 + 7] = e0 - o0;
+        tmp[v * 8 + 1] = e1 + o1; tmp[v * 8 + 6] = e1 - o1;
+        tmp[v * 8 + 2] = e2 + o2; tmp[v * 8 + 5] = e2 - o2;
+        tmp[v * 8 + 3] = e3 + o3; tmp[v * 8 + 4] = e3 - o3;
+    }
+
+    for (int h = 0; h < 2; ++h) {
+        int32_t off = h * 4;
+        int32x4_t m0 = vld1q_s32(tmp + 0 + off);
+        int32x4_t m1 = vld1q_s32(tmp + 8 + off);
+        int32x4_t m2 = vld1q_s32(tmp + 16 + off);
+        int32x4_t m3 = vld1q_s32(tmp + 24 + off);
+        int32x4_t m4 = vld1q_s32(tmp + 32 + off);
+        int32x4_t m5 = vld1q_s32(tmp + 40 + off);
+        int32x4_t m6 = vld1q_s32(tmp + 48 + off);
+        int32x4_t m7 = vld1q_s32(tmp + 56 + off);
+
+        int32x4_t s0 = vaddq_s32(m0, m4), s1 = vsubq_s32(m0, m4);
+        int32x4_t e0 = vaddq_s32(s0, m2), e1 = vaddq_s32(s1, m6);
+        int32x4_t e2 = vsubq_s32(s1, m6), e3 = vsubq_s32(s0, m2);
+
+        vst1q_s32(out + 0 + off,  vaddq_s32(e0, m1));
+        vst1q_s32(out + 56 + off, vsubq_s32(e0, m1));
+        vst1q_s32(out + 8 + off,  vaddq_s32(e1, m3));
+        vst1q_s32(out + 48 + off, vsubq_s32(e1, m3));
+        vst1q_s32(out + 16 + off, vaddq_s32(e2, m5));
+        vst1q_s32(out + 40 + off, vsubq_s32(e2, m5));
+        vst1q_s32(out + 24 + off, vaddq_s32(e3, m7));
+        vst1q_s32(out + 32 + off, vsubq_s32(e3, m7));
+    }
+}
 #endif
 
 static inline void zcvid_galois_dct8_2d_exact(const int32_t in[64], int32_t out[64]) {
-#if defined(__AVX2__)
-    zcvid_galois_dct8_2d_exact_avx2(in, out);
-#else
-    zcvid_galois_dct8_2d_exact_scalar(in, out);
+#if ZCVID_HAVE_AVX2
+    if (zcvid_cpu_has_avx2()) {
+        zcvid_galois_dct8_2d_exact_avx2(in, out);
+        return;
+    }
+#elif ZCVID_HAVE_NEON
+    if (zcvid_cpu_has_neon()) {
+        zcvid_galois_dct8_2d_exact_neon(in, out);
+        return;
+    }
 #endif
+    zcvid_galois_dct8_2d_exact_scalar(in, out);
 }
 
 static inline void zcvid_galois_idct8_2d_exact(const int32_t in[64], int32_t out[64]) {
-#if defined(__AVX2__)
-    zcvid_galois_idct8_2d_exact_avx2(in, out);
-#else
-    zcvid_galois_idct8_2d_exact_scalar(in, out);
+#if ZCVID_HAVE_AVX2
+    if (zcvid_cpu_has_avx2()) {
+        zcvid_galois_idct8_2d_exact_avx2(in, out);
+        return;
+    }
+#elif ZCVID_HAVE_NEON
+    if (zcvid_cpu_has_neon()) {
+        zcvid_galois_idct8_2d_exact_neon(in, out);
+        return;
+    }
 #endif
+    zcvid_galois_idct8_2d_exact_scalar(in, out);
 }
 
 /* Single-rounding codec wrappers: exact 2D transform + one final >> 11 or >> 19 */

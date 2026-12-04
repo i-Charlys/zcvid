@@ -48,21 +48,17 @@ static const uint16_t ZCRUDP_RANS_CUM[ZCRUDP_RANS_PROFILES][ZCRUDP_RANS_SYMS + 1
 };
 
 static inline uint8_t zcrudp_rans_pick_profile(size_t num_nz, size_t total_trits) {
-    if (total_trits == 0U) return 0U;
-    /* activity in per-mille */
-    size_t permille = (num_nz * 1000U) / total_trits;
-    if (permille <= 35U)  return 0U;
-    if (permille <= 110U) return 1U;
-    if (permille <= 240U) return 2U;
-    return 3U;
+    size_t denom = (total_trits > 0U) ? total_trits : 1U;
+    size_t permille = (total_trits > 0U) ? ((num_nz * 1000U) / denom) : 0U;
+    return (uint8_t)((permille > 35U) + (permille > 110U) + (permille > 240U));
 }
 
 static inline uint8_t zcrudp_rans_find_sym(uint32_t cf, const uint16_t cum[17]) {
     uint32_t s = 0U;
-    if (cf >= cum[s + 8U]) s += 8U;
-    if (cf >= cum[s + 4U]) s += 4U;
-    if (cf >= cum[s + 2U]) s += 2U;
-    if (cf >= cum[s + 1U]) s += 1U;
+    s += (uint32_t)(cf >= cum[s + 8U]) << 3;
+    s += (uint32_t)(cf >= cum[s + 4U]) << 2;
+    s += (uint32_t)(cf >= cum[s + 2U]) << 1;
+    s += (uint32_t)(cf >= cum[s + 1U]);
     return (uint8_t)s;
 }
 

@@ -669,8 +669,10 @@ static inline uint8_t zcvid_pim_fetch_qpel_4tap(const uint8_t *img, int w, int h
         {-11, 40, 40,-11 },
         { -2, 16, 54, -4 }
     };
-    int ix = x4 >> 2, fx = x4 & 3;
-    int iy = y4 >> 2, fy = y4 & 3;
+    int ix = (x4 >= 0) ? (x4 >> 2) : -(((-x4) + 3) >> 2);
+    int fx = x4 - ix * 4;
+    int iy = (y4 >= 0) ? (y4 >> 2) : -(((-y4) + 3) >> 2);
+    int fy = y4 - iy * 4;
     if (fx == 0 && fy == 0) {
         if (ix < 0) ix = 0; else if (ix >= w) ix = w - 1;
         if (iy < 0) iy = 0; else if (iy >= h) iy = h - 1;

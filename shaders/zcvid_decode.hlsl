@@ -95,11 +95,8 @@ void Dct8Inv1D(inout int x0, inout int x1, inout int x2, inout int x3,
 
 // 0: both coordinates even, 1: both odd, 2: mixed.
 uint TqClass(uint r) {
-    uint i = r >> 2;
-    uint j = r & 3u;
-    if (((i | j) & 1u) == 0u) return 0u;
-    if ((i & j & 1u) != 0u) return 1u;
-    return 2u;
+    uint p = ((r >> 2) & 1u) + (r & 1u);
+    return ((p & 1u) << 1) | (p >> 1);
 }
 
 int TqDequant(int level, uint r, uint qp) {
@@ -142,10 +139,13 @@ uint RefWordAt(int x, int y) {
 
 // Taps (sum 64) for a quarter-pel phase; phase 0 is the identity.
 int4 TapsQ(int f) {
-    if (f == 1) return int4(-4, 54, 16, -2);
-    if (f == 2) return int4(-4, 36, 36, -4);
-    if (f == 3) return int4(-2, 16, 54, -4);
-    return int4(0, 64, 0, 0);
+    static const int4 TAPS_Q[4] = {
+        int4( 0, 64,  0,  0),
+        int4(-4, 54, 16, -2),
+        int4(-4, 36, 36, -4),
+        int4(-2, 16, 54, -4)
+    };
+    return TAPS_Q[(uint)f & 3u];
 }
 
 uint FetchRefQ(uint px, uint py, int2 mvq) {

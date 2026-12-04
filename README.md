@@ -2,12 +2,12 @@
 
 [![CI](https://github.com/i-Charlys/zcvid/actions/workflows/ci.yml/badge.svg)](https://github.com/i-Charlys/zcvid/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Standard: C11](https://img.shields.io/badge/C-C11%20%2B%20AVX2-00599C.svg)](#layout)
+[![Standard: C11](https://img.shields.io/badge/C-C11%20%2B%20SIMD-00599C.svg)](#hardware-agnostic-architecture)
 [![Formal Proofs](https://img.shields.io/badge/Proofs-Lean%204%20%C2%B7%20Dafny%20%C2%B7%20Z3-6e40c9.svg)](#formal-verification)
 
-Ultra-low-latency hybrid video codec and algebraic/formal-verification testbed, originally built as a video profile for [`zcrudp`](../zcrudp) and [`zcstream`](../zcstream).
+Ultra-low-latency hybrid video codec, originally built as a video profile for [`zcrudp`](../zcrudp) and [`zcstream`](../zcstream). Standalone research mathematics, Sections IX–XIII formalizations, and combinatorial optimization tools live in the companion [`zcmath`](../zcmath) repository (`82cc51d`, `48` Lean 4.36.0 modules at `9e21d6d`), keeping `zcvid` strictly focused on the hardware-agnostic video codec plus its `6` pure Lean 4.36.0 codec modules and Dafny/Z3 proofs.
 
-Header-only C11, zero dynamic allocation on the core hot paths, bit-exact AVX2 and scalar implementations, D3D11 HLSL compute shaders (`cs_5_0`), and machine-checked formal proofs in **Lean 4**, **Dafny**, and **Z3**.
+Header-only C11, zero dynamic allocation on the core hot paths, bit-exact AVX2 / NEON / scalar implementations (`zcvid_simd.h`), wave-agnostic D3D11 HLSL compute shaders (`cs_5_0`), and machine-checked formal proofs in **Lean 4.36.0**, **Dafny**, and **Z3**.
 
 > [!NOTE]
 > **AI-Built Project & Engineering Benchmark**
@@ -36,6 +36,7 @@ Header-only C11, zero dynamic allocation on the core hot paths, bit-exact AVX2 a
 | `include/zcvid_codec.h` | Plane/frame encoder and decoder: RLE skip, Realloc v2 (`W1`/`W2` fused tokens), Jayant ADM, rolling Intra-Refresh, `DELTA_2X`, `INTRA_Q_EC`, closed-loop JND, fused decode, global/per-tile MC (`TILE_MV_DPCM`, Y→UV NV12), rate control |
 | `include/zcvid_entropy.h` | Adaptive binary range coder, trit context model, lossless & quantized anchor models |
 | `include/zcvid_rans.h` | 4-way interleaved 12-bit static rANS coder (`DELTA_RANS`) with 4 compile-time CDF profiles |
+| `include/zcvid_simd.h` | Portable C11 architecture detection, runtime CPUID+OSXSAVE/XGETBV AVX2 dispatch, NEON/scalar selection, spin-wait relax, bit-scan helpers, and `ZCVID_DISABLE_SIMD=1` override |
 | `include/zcvid_mt.h` | Persistent worker pool (OS sleep/wake) for sliced delta/intra encode, decay, and ordered decode |
 | `include/zcvid_zcrudp_bridge.h` | Routes packets to a reliable (`INTRA*`, `TILE_MV*`) or unreliable (`DELTA*`) channel |
 | `include/zcvid_latent_hybrid.h` | Exact 12-mul 1D HEVC-style DCT8/IDCT8 (scalar + AVX2), sparse LL 4×4 CSBF & deg-2 Poly 3×3 fast decoders, `HYBRID_ESR` multi-threaded hybrid codec |
@@ -43,14 +44,28 @@ Header-only C11, zero dynamic allocation on the core hot paths, bit-exact AVX2 a
 | `include/zcvid_parallel_intra_mv.h` | Wavefront-free 2-pass Red-Black 4-Dir Harmonic Intra (`ZCRB`) with adaptive 1-bit RDO gate + sub-32×32 Merge-MV partitioning (`ZCMV`: Quadtree & Weil 16-state non-quadtree) |
 | `include/zcvid_galois_dct8.h` | *Research*: Exact 116-mul 2D non-separable Galois-subfield DCT8/IDCT8 over $\mathbb{Q}(\cos(\pi/16))$ via CRT lifting (scalar + AVX2) |
 | `include/zcvid_tropical_simplicial.h` | *Research*: Unified Linear/Tropical/Free-Energy semiring, differentiable greedy Gibbs free-energy solver, 2D simplicial complex ($d_1 \circ d_0 = 0$), speculative parallel RDO with local-dependency selective rollback |
-| `shaders/zcvid_encode.hlsl`, `shaders/zcvid_decode.hlsl` | D3D11 compute (`cs_5_0`) YCbCr encoder and decoder used by [`zcstream`](../zcstream): pyramid motion search with quarter-pel refinement, `CSSubTileMV` 16×16 merge-MV + RDO split gate (`mode_flags & 512`), 4-tap interpolation, zcvid deltas, 4×4/8×8 integer transform (intra and motion residual), display deblocking. Integer interpolation and inverse transform are shared word for word for bit-exactness across GPUs and `zcvid_gpu_cpu_dec.h`. |
-| `tests/test_zcvid_proofs.c` | Exhaustive & adversarial proof suite (**23 proofs**) run by `make test` and `make sanitize` |
+| `shaders/zcvid_encode.hlsl`, `shaders/zcvid_decode.hlsl` | Wave-agnostic D3D11 compute (`cs_5_0`, `groupshared`-only reductions, zero SM 6.0 `Wave*` intrinsics) YCbCr encoder and decoder used by [`zcstream`](../zcstream): pyramid motion search with quarter-pel refinement, `CSSubTileMV` 16×16 merge-MV + RDO split gate (`mode_flags & 512`), 4-tap interpolation, zcvid deltas, 4×4/8×8 integer transform (intra and motion residual), display deblocking. Integer interpolation and inverse transform are shared word for word for bit-exactness across GPUs and `zcvid_gpu_cpu_dec.h`. |
+| `tests/test_zcvid_proofs.c`, `tests/test_zcvid_simd_parity.c` | Exhaustive & adversarial proof suite (**23 proofs**) plus runtime SIMD-vs-scalar bit-exact parity (`memcmp == 0`) run by `make test`, `make sanitize`, and `ctest` |
 | `tests/bench_latent_hybrid.c` | Transform circuit microbenchmarks, RD curves, 1080p multi-thread throughput, Galois-116 2D, Tropical-Simplicial & `ZCRB`/`ZCMV` benchmarks |
 | `tests/bench_image.c` | Real-photograph benchmark comparing token vs range-coded sizes and speeds |
-| `proofs/lean4/` | **6 pure Lean 4** formal proof modules (`0 Mathlib`, `0 sorry`, `0 custom axioms`), verified by `make test-lean` |
+| `proofs/lean4/` | **6 pure Lean 4.36.0** codec proof modules (`0 Mathlib`, `0 sorry`, `0 sorryAx`), verified by `make test-lean` (research math modules moved to [`../zcmath`](../zcmath)) |
 | `proofs/dafny/`, `proofs/tq_budget_scan.dfy` | **Dafny** formal proofs for closed-loop ADM/PDQ invariants, rANS headroom, and prefix-sum transform budget scan |
-| `proofs/z3/`, `proofs/encode_checks_z3.py` | **Z3** SMT checks for HLSL shader overflow safety, rANS tables, and pixel-pair bounds |
+| `proofs/z3/`, `proofs/encode_checks_z3.py` | **Z3** SMT checks for HLSL shader overflow safety, rANS tables, and pixel-pair bounds (`14/14 PASS`) |
 | `docs/research/ZCVID_VIDEO_TRANSPORT.md` | Design study (French) |
+
+---
+
+## Hardware-Agnostic Architecture
+
+`zcvid` and [`zcstream`](../zcstream) separate ISA/vendor acceleration from portable C11/compute paths while preserving bit-exact output:
+
+| Target / Layer | Detection & Dispatch | Build / Runtime Controls | Verification |
+| :--- | :--- | :--- | :--- |
+| **x86_64 (AVX2 + scalar fallback)** | Compile-time `__AVX2__` + runtime `CPUID` leaf 1 (`OSXSAVE` + `AVX`), `XGETBV` (`XCR0` YMM bits `1..2`), and leaf 7 (`AVX2`) in [`include/zcvid_simd.h`](include/zcvid_simd.h) | `ZCVID_SIMD=AUTO\|PORTABLE\|AVX2\|SCALAR`; runtime `ZCVID_DISABLE_SIMD=1` or `zcvid_simd_set_force_scalar(1)` | `test_zcvid_simd_parity` (`memcmp == 0`) |
+| **ARM64 / Apple Silicon / ARM32** | `__aarch64__` / `_M_ARM64` (`ZCVID_HAVE_NEON`, `yield` relax) & ARM32 NEON (`-mfpu=neon`) | `ZCVID_SIMD=AUTO\|PORTABLE\|NEON\|SCALAR`; `ZCVID_DISABLE_SIMD=1` | Cross-compiled C11 scalar/NEON paths |
+| **RISC-V 64 & Generic C11** | `__riscv_xlen == 64` and non-x86/ARM targets route cleanly to portable C11 scalar + `atomic_signal_fence` relax | `ZCVID_SIMD=PORTABLE\|SCALAR` | `0`-intrinsic C11 scalar fallback |
+| **Wave-Agnostic HLSL Compute (`cs_5_0`)** | [`shaders/zcvid_encode.hlsl`](shaders/zcvid_encode.hlsl) and [`shaders/zcvid_decode.hlsl`](shaders/zcvid_decode.hlsl) use `groupshared` reductions + `GroupMemoryBarrierWithGroupSync()` with zero SM 6.0 `Wave*` intrinsics | Portable across NVIDIA, AMD, Intel, Qualcomm, ARM, and Apple GPUs | Bit-exact vs `zcvid_gpu_cpu_dec.h` |
+| **Multi-Vendor Host (`zcstream`)** | DXGI hardware adapter selection (skipping WARP `0x1414`), `0x10DE`-gated Direct NVENC, and zero-SDK Vulkan compute probe (`gpu_vulkan_probe.h`) | `ZC_GPU_VENDOR`, `ZC_PREFER_NVIDIA=1`, `-DZCRUDP_PORTABLE_CODEC=ON` | `zcstream` `test_hardware_agnostic` |
 
 ---
 
@@ -94,9 +109,9 @@ Built in [`include/zcvid_parallel_intra_mv.h`](include/zcvid_parallel_intra_mv.h
 - **Parallel 2-Pass Red-Black Edge-Weighted Harmonic Intra (`ZCRB`, 0 wavefront)**:
   - Red blocks (`(bx+by)&1 == 0`) are coded independently from `128`; Black blocks (`(bx+by)&1 == 1`) are predicted in parallel from all 4 decoded Red neighbor borders (`T, B, L, R`) with inverse-gradient edge weighting and an adaptive 1-bit RDO gate (`harm_flag`).
   - Measured on `512×384` (4 intra scenes × 5 QPs vs `FLAT_128`, `0` mismatch): **`-28.24%` BD-Rate / `+5.24 dB` BD-PSNR** mean (`-26.66%` / `+6.93 dB` Desktop UI, `-49.04%` / `+9.53 dB` Smooth Gradients, `-32.24%` / `+3.99 dB` Mixed HUD, and `-5.03%` / `+0.50 dB` on 45° diagonals/checkerboard thanks to the 1-bit RDO gate).
-- **Sub-32×32 Merge-MV Partitioning (`ZCMV`: `QUADTREE` & Weil 16-State Non-Quadtree `WEIL16` vs fixed `TILE32`, plus GPU HLSL `CSSubTileMV`)**:
-  - `bench_latent_hybrid` (`512×384` dragged UI window, `0` mismatch, full MV + partition + `HYBRID_ESR` bits): `QUADTREE` = **`-14.46%` BD-Rate / `+0.96 dB`**, `WEIL16` = **`-13.72%` BD-Rate / `+0.90 dB`**. On multi-object scenes with moving windows, HUD overlays, shifted sprites & zoom, sub-32×32 Merge-MV reaches **`-53.87%` BD-Rate / `+7.92 dB`** (`WEIL16`) vs **`-53.33%` / `+7.87 dB`** (`QUADTREE`) over fixed `32×32` tiles.
-  - **Live GPU HLSL `CSSubTileMV` (`1920×1080 @ 120Hz`, 25 Mbps target, `zcstream/build/zcvid_motion_bench.exe`, `0` GPU & `zcvid_gpu_cpu_dec` mismatch)**: improves mixed-motion scenes (`MULTI=1`: scrolling BG + dragged UI card + static HUD + sprites) by **`+2.94 dB`** avg PSNR (`46.26 -> 49.20 dB`, `min 45.80 -> 48.47 dB`) while cutting bitrate (`27.5 -> 26.3 Mbps`), and improves `FPAN(2.5,1.25)` (`39.36 -> 39.59 dB`, `31.0 -> 30.3 Mbps`), `ZOOM=2` (`39.59 -> 39.66 dB`, `31.4 -> 31.1 Mbps`), and `CINEMA=1` (`43.12 -> 43.13 dB`, `min 38.50 -> 38.62 dB`).
+- **Sub-32×32 Merge-MV Partitioning (`ZCMV`: `QUADTREE` & CPU 4-bit Column-DP Non-Quadtree `WEIL16` vs fixed `TILE32`, plus GPU HLSL `CSSubTileMV`)**:
+  - `bench_latent_hybrid` (`512×384` dragged UI window, `0` mismatch, full MV + partition + `HYBRID_ESR` bits): `QUADTREE` = **`-14.46%` BD-Rate / `+0.96 dB`**, `WEIL16` = **`-13.72%` BD-Rate / `+0.90 dB`**. On multi-object scenes with moving windows, HUD overlays & zoom (de-biased with PCHIP 5-QP integration and full 12-bit `tile_mv` header accounting alongside analytic per-block MV bits), sub-32×32 Merge-MV reaches **`-40.35%` BD-Rate / `+6.36 dB`** (`WEIL16` 4-bit column DP) vs **`-39.88%` / `+6.30 dB`** (`QUADTREE`) over fixed `32×32` tiles.
+  - **Live GPU HLSL `CSSubTileMV` (`1920×1080 @ 120Hz`, 25 Mbps target, `zcstream/build/zcvid_motion_bench.exe`, `0` GPU & `zcvid_gpu_cpu_dec` mismatch)**: splits `32×32` tiles into 4 fixed `16×16` quadrants (no 4-bit DP on GPU) and improves mixed-motion scenes (`MULTI=1`: scrolling BG + dragged UI card + static HUD + sprites) by **`+2.94 dB`** avg PSNR (`46.26 -> 49.20 dB`, `min 45.80 -> 48.47 dB`) while cutting bitrate (`27.5 -> 26.3 Mbps`), and improves `FPAN(2.5,1.25)` (`39.36 -> 39.59 dB`, `31.0 -> 30.3 Mbps`), `ZOOM=2` (`39.59 -> 39.66 dB`, `31.4 -> 31.1 Mbps`), and `CINEMA=1` (`43.12 -> 43.13 dB`, `min 38.50 -> 38.62 dB`).
 
 ### 4. Honest Research Ledger (Experiments Kept as Research vs Discarded)
 
@@ -120,30 +135,34 @@ With direct-column `IDCT8` register-to-output writeout (eliminating `groupshared
 
 | Scene (`1920×1080 @ 120 Hz`) | Avg PSNR *(min)* | Bitrate | GPU Enc / Dec *(avg)* | GPU/CPU Bit-Exact Mismatch & Fuzz |
 | :--- | :--- | :--- | :--- | :--- |
-| **`MULTI=1`** *(pan BG + UI + HUD + sprites)* | **`48.70 dB`** *(48.18)* | `26.8 Mbps` (`27.9 kB/fr`) | `1.84 ms` / `0.15 ms` | `0` mismatch · `1,040` fuzz decodes (`0` err) |
+| **`MULTI=1`** *(pan BG + UI + HUD + sprites)* | **`48.70 dB`** *(48.18)* | `26.8 Mbps` (`27.9 kB/fr`) | `1.73 ms` enc *(`0.47 ms` GPU active + 8.3 MB upload)* / `0.14 ms` dec | `0` mismatch · `1,340` fuzz decodes (`0` err) |
 | **`FPAN=2.5,1.25`** *(bicubic fractional pan)* | **`40.11 dB`** *(39.15)* | `28.3 Mbps` (`29.4 kB/fr`) | `2.69 ms` / `0.17 ms` | `0` mismatch · `1,060` fuzz decodes (`0` err) |
 | **`ZOOM=2`** *(optical zoom)* | **`42.02 dB`** *(41.61)* | `29.3 Mbps` (`30.6 kB/fr`) | `2.76 ms` / `0.19 ms` | `0` mismatch · `1,060` fuzz decodes (`0` err) |
 | **`CINEMA=1`** *(hard cuts + fade + zoom)* | **`43.15 dB`** *(38.69)* | `26.3 Mbps` (`27.4 kB/fr`) | `2.20 ms` / `0.17 ms` | `0` mismatch · `1,360` fuzz decodes (`0` err) · **`f60` cut `-15.4%` B** |
 
 > [!NOTE]
 > The reference `NVENC` baseline in the same harness (`NVENC=1`) measures `30.26 dB` (`MULTI`), `31.40 dB` (`FPAN`), `31.57 dB` (`ZOOM`), and `29.60 dB` (`CINEMA`, min `27.22`) at `20.9–24.5 Mbps` (`2.46–3.12 ms` enc); it traverses an MFT/Video Processor NV12 4:2:0 BT.601 path whereas `zcvid` stays full-chroma closed-loop YCbCr 4:4:4.
+>
+> **TITAN RTX `ZCVID_PROFILE=1 CPUDEC=1` GPU Timestamp Breakdown (`zcvid_motion_bench.exe`):**
+> - **1080p `MULTI=1` (`1920×1080 @ 120 Hz`, `25 Mbps`)**: `48.70 dB` avg (`48.18` min), `26.8 Mbps`, GPU stages `584 µs` (`luma=23 mv=180 pred=57 tq=287 enc=5 dma=32`), `enc avg=1836 µs` / `dec avg=121 µs`, `mismatch=0`, `zcvid_gpu_cpu_dec bit-exact mismatch=0`.
+> - **4K `v=(2,1)` (`3840×2160 @ 120 Hz`, `50 Mbps`)**: `48.14 dB` avg (`47.57` min), `34.8 Mbps`, GPU stages `2198 µs` (`luma=82 mv=652 pred=236 tq=1146 enc=6 dma=76`), `enc avg=5492 µs` / `dec avg=269 µs`, `mismatch=0`, `zcvid_gpu_cpu_dec bit-exact mismatch=0`.
+> - **Standalone Hahn-Weil / Tropical Compute Kernels (`zcmath/shaders`)**: `CS_BlellochTropicalRDO` (`82.38 µs` on `32,768` blocks), `CS_J2TubularResolvent` (`39.07 µs` on `1024 × n=64`), `CS_TreeSurgZ2Step` (`56.71 µs` at `N=1024`, `85.56 µs` at `N=8192`), and `CS_BrualdiScoreUpdate` (`16.82 µs` at `n=16`, `761.76 µs` at `n=64`) — see [`zcmath/shaders/README.md`](../zcmath/shaders/README.md).
 
 ---
 
 ## Formal Verification
 
-The `proofs/` directory contains **zero-`sorry` Lean 4 proofs** (pure Lean 4 core, **no Mathlib dependency**, audited via `#print axioms`), alongside **Dafny** and **Z3** verification artifacts and **23 C11 runtime/exhaustive proofs**:
+The `proofs/` directory contains **6 zero-`sorry` Lean 4.36.0 codec modules** (pure Lean 4 core, **no Mathlib dependency**, audited via `#print axioms` with zero `sorryAx`), alongside **Dafny** and **Z3** verification artifacts and **23 C11 runtime/exhaustive proofs** (while the `48`-module research mathematics suite lives in [`../zcmath`](../zcmath)):
 
 | Module / Tool | Scope Verified | Highlight Theorems / Checks |
 | :--- | :--- | :--- |
 | `proofs/lean4/ZcvidCore.lean` | Core codec invariants & arithmetic bounds | Pure Lean 4 core, `0 sorry` |
 | `proofs/lean4/ZcvidCLADM.lean` | Closed-loop Adaptive Delta Modulation convergence | Quantizer / step update invariants |
-| `proofs/lean4/ZcvidDCT8Circuit.lean` | 1D 12-mul DCT8 circuit & Morgenstern circuit lower bounds | `morgenstern_circuit_lower_bound`, `hevc_dct8_2d_morgenstern_bound_from_det` |
-| `proofs/lean4/ZcvidGalois2D.lean` | 2D $\mathbb{Q}(\cos(\pi/16))$ CRT Galois DCT8 exactness | `phi8_no_int_quad_factor`, `dct8_2d_galois_116mul_exact`, `matVec_matMul_assoc` |
-| `proofs/lean4/ZcvidTropicalSimplicial.lean` | Simplicial boundary, Gibbs free-energy lower bound, speculative rollback termination | `simplicial_d1_d0_zero`, `gibbs_ground_state_lb`, `spec_rollback_exact_termination` |
-| `proofs/lean4/ZcvidHahnWeil.lean` | Causal Hahn-Weil semiring (16 theorems, Sections I–VIII: Causal Ghost, Pareto-Weil dominance, Hahn-Cantor isomorphism, Weil cover, Pareto butterfly, decision lattices & causal projection homomorphism, Axiome A1 budget-gate annihilator) | `addCausal_assoc`, `pareto_butterfly_cancels_at_closure`, `joinDec_assoc`, `projDec_mulCausal`, `mulBudget_annihilates`, `weil_disjoint_cover_card` |
-| `proofs/dafny/` & `tq_budget_scan.dfy` | CL-ADM/PDQ invariants, rANS headroom, parallel prefix-sum budget scan | Dafny 4.x machine-checked |
-| `proofs/z3/` & `encode_checks_z3.py` | HLSL shader overflow margins, rANS tables, 4-px partner bounds | Z3 SMT unsat proofs |
+| `proofs/lean4/ZcvidDCT8Circuit.lean` & `ZcvidGalois2D.lean` | 1D/2D 12-mul & CRT Galois DCT8 exactness, Morgenstern circuit bound *(taking external `hdet` for `hevcK`)* | `phi8_no_int_quad_factor`, `dct8_2d_galois_116mul_exact`, `morgenstern_circuit_lower_bound`, `hevc_dct8_2d_morgenstern_bound_from_det` |
+| `proofs/lean4/ZcvidTropicalSimplicial.lean` | Finite-sum sandwich / ground-state inequalities, speculative rollback termination *(elementary `Int`/`Nat` identities)* | `simplicial_d1_d0_zero`, `gibbs_ground_state_lb`, `spec_rollback_exact_termination` |
+| `proofs/lean4/ZcvidHahnWeil.lean` | Discrete lexicographic `(val, eta, amp)` max-plus algebra, subset bitmasks, join-semilattice projections, capped `Option Nat` addition (**21 theorems**, 0 Mathlib) | `addCausal_assoc`, `pareto_butterfly_cancels_at_closure`, `joinDec_assoc`, `projDec_mulCausal`, `mulBudget_annihilates`, `weil_disjoint_cover_card` |
+| `proofs/tq_budget_scan.dfy` | Legacy 2-tier prefix-sum budget scan spec (`M = 96`, prior to live 16-bin RDO histogram) | Dafny 4.11 (`19 verified, 0 errors`) |
+| `proofs/encode_checks_z3.py` | Groupshared prefix scans, legacy `EncodePair` partner bounds, 4-tap QPel & **4×4 core** 32-bit overflow bounds | Z3 SMT proofs (`14/14 PASS`) |
 | `tests/test_zcvid_proofs.c` | **23 C11 proofs** (`make test`, `make sanitize`) | Includes `[PROOF 21]`–`[PROOF 23]` (Galois 116-mul, Tropical-Simplicial, `ZCRB` & `ZCMV`) |
 
 ---
@@ -153,17 +172,18 @@ The `proofs/` directory contains **zero-`sorry` Lean 4 proofs** (pure Lean 4 cor
 With Make (Linux, macOS, Windows MinGW/Clang):
 
 ```sh
-make test                        # packing + codec + 23 formal C11 proofs (-O3 -mavx2)
-make sanitize                    # same suite under ASan + UBSan (AVX2 included)
-make bench-latent                # 1D/2D transform circuits, HYBRID_ESR, ZCRB/ZCMV & 1080p MT benchmarks
-make test-lean                   # verify all 6 pure Lean 4 proof modules (requires lean)
-make bench-image IMG=photo.pgm   # token vs entropy-coded size on a real picture
+make test ZCVID_SIMD=AUTO       # packing + codec + 23 proofs + SIMD/scalar parity
+make test ZCVID_SIMD=PORTABLE   # force scalar build (-mno-avx2 on x86)
+make sanitize                   # same suite under ASan + UBSan
+make bench-latent               # 1D/2D transform circuits, HYBRID_ESR, ZCRB/ZCMV & 1080p MT benchmarks
+make test-lean                  # verify all 6 pure Lean 4.36.0 codec modules (requires lean)
+make bench-image IMG=photo.pgm  # token vs entropy-coded size on a real picture
 ```
 
-Or with CMake (cross-platform, including Windows MSVC & ARM64):
+Or with CMake (cross-platform, including Windows MSVC, ARM64, and RISC-V 64):
 
 ```sh
-cmake -S . -B build
+cmake -S . -B build -DZCVID_SIMD=AUTO   # AUTO | PORTABLE | AVX2 | NEON | SCALAR
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```

@@ -449,13 +449,13 @@ static inline void zcrudp_tec_hist_clear(zcrudp_tec_model_t *m, size_t from, siz
 
 static inline void zcrudp_tec_enc_run(zcrudp_rc_enc_t *e, zcrudp_tec_model_t *m, uint64_t run) {
     zcrudp_rc_enc_egk(e, m->run[m->run_set], ZCRUDP_TEC_RUN_CTX, ZCRUDP_TEC_RUN_MAXLEN, run);
-    m->run_set = (run == 0U) ? 0U : (run < 4U) ? 1U : 2U;
+    m->run_set = (uint32_t)(run > 0U) + (uint32_t)(run >= 4U);
 }
 
 static inline uint64_t zcrudp_tec_dec_run(zcrudp_rc_dec_t *d, zcrudp_tec_model_t *m) {
     uint64_t run = zcrudp_rc_dec_egk(d, m->run[m->run_set], ZCRUDP_TEC_RUN_CTX,
                                      ZCRUDP_TEC_RUN_MAXLEN);
-    m->run_set = (run == 0U) ? 0U : (run < 4U) ? 1U : 2U;
+    m->run_set = (uint32_t)(run > 0U) + (uint32_t)(run >= 4U);
     return run;
 }
 
@@ -497,21 +497,18 @@ static inline void zcrudp_iec_model_reset(zcrudp_iec_model_t *m) {
 
 /** Activity bucket from the magnitudes of the neighbouring residuals. */
 static inline uint32_t zcrudp_iec_bucket(uint32_t act) {
-    if (act == 0U) return 0U;
-    if (act <= 2U) return 1U;
-    if (act <= 5U) return 2U;
-    if (act <= 11U) return 3U;
-    if (act <= 24U) return 4U;
-    return 5U;
+    return (uint32_t)(act > 0U) + (uint32_t)(act > 2U) + (uint32_t)(act > 5U) +
+           (uint32_t)(act > 11U) + (uint32_t)(act > 24U);
 }
 
 /** Median edge detector of JPEG-LS: left a, above b, above-left c. */
 static inline uint8_t zcrudp_iec_med(uint8_t a, uint8_t b, uint8_t c) {
-    uint8_t mn = (a < b) ? a : b;
-    uint8_t mx = (a < b) ? b : a;
-    if (c >= mx) return mn;
-    if (c <= mn) return mx;
-    return (uint8_t)((int32_t)a + (int32_t)b - (int32_t)c);
+    int32_t mn = (a < b) ? (int32_t)a : (int32_t)b;
+    int32_t mx = (a > b) ? (int32_t)a : (int32_t)b;
+    int32_t p  = (int32_t)a + (int32_t)b - (int32_t)c;
+    p = (p < mn) ? mn : p;
+    p = (p > mx) ? mx : p;
+    return (uint8_t)p;
 }
 
 static inline void zcrudp_iec_enc_residual(zcrudp_rc_enc_t *e, zcrudp_iec_model_t *m,

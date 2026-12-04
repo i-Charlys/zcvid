@@ -466,17 +466,60 @@ static inline bool zcvid_ts_pool_init(zcvid_ts_pool_t *p, size_t nthreads) {
     InitializeConditionVariable(&p->cv_work);
     InitializeConditionVariable(&p->cv_done);
 #else
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv_work, NULL);
-    pthread_cond_init(&p->cv_done, NULL);
+    if (pthread_mutex_init(&p->mu, NULL) != 0) {
+        p->nthreads = 1u;
+        return false;
+    }
+    if (pthread_cond_init(&p->cv_work, NULL) != 0) {
+        pthread_mutex_destroy(&p->mu);
+        p->nthreads = 1u;
+        return false;
+    }
+    if (pthread_cond_init(&p->cv_done, NULL) != 0) {
+        pthread_cond_destroy(&p->cv_work);
+        pthread_mutex_destroy(&p->mu);
+        p->nthreads = 1u;
+        return false;
+    }
 #endif
     for (size_t t = 0u; t < nthreads; ++t) {
         p->args[t].pool = p;
         p->args[t].tid = t;
 #if defined(_WIN32)
         p->threads[t] = CreateThread(NULL, 0, zc_ts_worker_proc, &p->args[t], 0, NULL);
+        if (!p->threads[t]) {
+            if (t > 0u) {
+                EnterCriticalSection(&p->mu);
+                p->stop = 1;
+                WakeAllConditionVariable(&p->cv_work);
+                LeaveCriticalSection(&p->mu);
+                for (size_t j = 0u; j < t; ++j) {
+                    WaitForSingleObject(p->threads[j], INFINITE);
+                    CloseHandle(p->threads[j]);
+                    p->threads[j] = NULL;
+                }
+            }
+            DeleteCriticalSection(&p->mu);
+            p->nthreads = 1u;
+            return false;
+        }
 #else
-        pthread_create(&p->threads[t], NULL, zc_ts_worker_proc, &p->args[t]);
+        if (pthread_create(&p->threads[t], NULL, zc_ts_worker_proc, &p->args[t]) != 0) {
+            if (t > 0u) {
+                pthread_mutex_lock(&p->mu);
+                p->stop = 1;
+                pthread_cond_broadcast(&p->cv_work);
+                pthread_mutex_unlock(&p->mu);
+                for (size_t j = 0u; j < t; ++j) {
+                    pthread_join(p->threads[j], NULL);
+                }
+            }
+            pthread_cond_destroy(&p->cv_done);
+            pthread_cond_destroy(&p->cv_work);
+            pthread_mutex_destroy(&p->mu);
+            p->nthreads = 1u;
+            return false;
+        }
 #endif
     }
     return true;
@@ -549,7 +592,9 @@ static inline bool zcvid_ts_rdo_spec_solve(
     uint8_t *out_modes,
     zcvid_ts_spec_stats_t *out_stats) {
     if (!bw || !bh || !energies || !coupling || !out_modes) return false;
+    if (bw > SIZE_MAX / bh) return false;
     size_t n = bw * bh;
+    if (n > SIZE_MAX / sizeof(zc_ts_ctx_t) || n > SIZE_MAX / sizeof(size_t)) return false;
     uint8_t *mode_next = (uint8_t *)malloc(n * sizeof(uint8_t));
     zc_ts_ctx_t *ctx_used = (zc_ts_ctx_t *)malloc(n * sizeof(zc_ts_ctx_t));
     size_t *dirty = (size_t *)malloc(n * sizeof(size_t));

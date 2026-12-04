@@ -21,14 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-#if defined(_M_X64) || defined(_M_IX86)
-#include <immintrin.h>
-#endif
-#elif defined(__AVX2__)
-#include <immintrin.h>
-#endif
+#include "zcvid_simd.h"
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define ZCVID_LH_ALIGNAS64 _Alignas(64)
@@ -611,7 +604,7 @@ static inline void zcvid_lh_dct8_inv_scalar(const int32_t in[64], int32_t out[64
     }
 }
 
-#if defined(__AVX2__)
+#if ZCVID_HAVE_AVX2
 static inline void zcvid_lh_transpose8x8_avx2(__m256i r[8]) {
     __m256i t0 = _mm256_unpacklo_epi32(r[0], r[1]);
     __m256i t1 = _mm256_unpackhi_epi32(r[0], r[1]);
@@ -714,7 +707,7 @@ static inline void zcvid_lh_dct8_1d_avx2(__m256i s[8], int32_t rnd_val, int shif
 
 /* Native 32-bit AVX2 12-mul Negacyclic-Karatsuba + Gauss forward 8x8 DCT
  * (exact for |in| <= 4095, Lean-4 proved; INT32_MIN-safe range guard -> 64-bit ref). */
-static inline void zcvid_lh_dct8_fwd(const int32_t in[64], int32_t out[64]) {
+static inline void zcvid_lh_dct8_fwd_avx2(const int32_t in[64], int32_t out[64]) {
     __m256i v[8];
     const __m256i lo = _mm256_set1_epi32(-4095);
     const __m256i hi = _mm256_set1_epi32(4095);
@@ -772,7 +765,7 @@ static inline void zcvid_lh_dct8_inv_1d_avx2(__m256i c[8], int32_t rnd_val, int 
     }
 }
 
-static inline void zcvid_lh_dct8_inv(const int32_t in[64], int32_t out[64]) {
+static inline void zcvid_lh_dct8_inv_avx2(const int32_t in[64], int32_t out[64]) {
     __m256i v[8];
     const __m256i lo = _mm256_set1_epi32(-65535);
     const __m256i hi = _mm256_set1_epi32(65535);
@@ -792,15 +785,27 @@ static inline void zcvid_lh_dct8_inv(const int32_t in[64], int32_t out[64]) {
     zcvid_lh_dct8_inv_1d_avx2(v, 2048, 12);
     for (int i = 0; i < 8; ++i) _mm256_storeu_si256((__m256i *)(out + i * 8), v[i]);
 }
-#else
+#endif
+
 static inline void zcvid_lh_dct8_fwd(const int32_t in[64], int32_t out[64]) {
+#if ZCVID_HAVE_AVX2
+    if (zcvid_cpu_has_avx2()) {
+        zcvid_lh_dct8_fwd_avx2(in, out);
+        return;
+    }
+#endif
     zcvid_lh_dct8_fwd_scalar(in, out);
 }
 
 static inline void zcvid_lh_dct8_inv(const int32_t in[64], int32_t out[64]) {
+#if ZCVID_HAVE_AVX2
+    if (zcvid_cpu_has_avx2()) {
+        zcvid_lh_dct8_inv_avx2(in, out);
+        return;
+    }
+#endif
     zcvid_lh_dct8_inv_scalar(in, out);
 }
-#endif
 
 /* Bit-exact sparse/CSBF-aware 8x8 IDCT8 for POLY_ESR (Lean 4 proved in Theorem 6a/6b/6c/6d):
  *  - poly_only (3x3 degree-2 polynomial): skips rows/cols 3..7 completely (~17 AVX2 ops!)
@@ -827,34 +832,37 @@ static inline void zcvid_lh_dct8_inv_sparse(const int32_t in[64], uint32_t csbf,
             for (uint32_t i = 0U; i < 64U; ++i) out[i] = v;
             return;
         }
-#if defined(__AVX2__)
-        const __m256i k1 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[1]);
-        const __m256i k2 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[2]);
-        const __m256i c64 = _mm256_set1_epi32(64);
-        const __m256i c2048 = _mm256_set1_epi32(2048);
+#if ZCVID_HAVE_AVX2
+        if (zcvid_cpu_has_avx2()) {
+            const __m256i k1 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[1]);
+            const __m256i k2 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[2]);
+            const __m256i c64 = _mm256_set1_epi32(64);
+            const __m256i c2048 = _mm256_set1_epi32(2048);
 
-        /* Row 0: (0,0), (0,1), (0,2); Row 1: (1,0), (1,1); Row 2: (2,0) */
-        __m256i t0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(
-            _mm256_set1_epi32(64 * in[0]),
-            _mm256_mullo_epi32(_mm256_set1_epi32(in[1]), k1)),
-            _mm256_add_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(in[2]), k2), c64)), 7);
-        __m256i t1 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(
-            _mm256_set1_epi32(64 * in[8]),
-            _mm256_mullo_epi32(_mm256_set1_epi32(in[9]), k1)), c64), 7);
-        __m256i t2 = _mm256_set1_epi32((64 * in[16] + 64) >> 7);
+            /* Row 0: (0,0), (0,1), (0,2); Row 1: (1,0), (1,1); Row 2: (2,0) */
+            __m256i t0 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(
+                _mm256_set1_epi32(64 * in[0]),
+                _mm256_mullo_epi32(_mm256_set1_epi32(in[1]), k1)),
+                _mm256_add_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(in[2]), k2), c64)), 7);
+            __m256i t1 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(
+                _mm256_set1_epi32(64 * in[8]),
+                _mm256_mullo_epi32(_mm256_set1_epi32(in[9]), k1)), c64), 7);
+            __m256i t2 = _mm256_set1_epi32((64 * in[16] + 64) >> 7);
 
-        __m256i b0 = _mm256_slli_epi32(t0, 6);
-        static const int32_t k1y[4] = { 89, 75, 50, 18 };
-        static const int32_t k2y[4] = { 83, 36, -36, -83 };
-        for (uint32_t y = 0U; y < 4U; ++y) {
-            __m256i ev = _mm256_add_epi32(b0, _mm256_mullo_epi32(t2, _mm256_set1_epi32(k2y[y])));
-            __m256i od = _mm256_mullo_epi32(t1, _mm256_set1_epi32(k1y[y]));
-            _mm256_storeu_si256((__m256i *)(out + y * 8U),
-                                _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(ev, od), c2048), 12));
-            _mm256_storeu_si256((__m256i *)(out + (7U - y) * 8U),
-                                _mm256_srai_epi32(_mm256_add_epi32(_mm256_sub_epi32(ev, od), c2048), 12));
+            __m256i b0 = _mm256_slli_epi32(t0, 6);
+            static const int32_t k1y[4] = { 89, 75, 50, 18 };
+            static const int32_t k2y[4] = { 83, 36, -36, -83 };
+            for (uint32_t y = 0U; y < 4U; ++y) {
+                __m256i ev = _mm256_add_epi32(b0, _mm256_mullo_epi32(t2, _mm256_set1_epi32(k2y[y])));
+                __m256i od = _mm256_mullo_epi32(t1, _mm256_set1_epi32(k1y[y]));
+                _mm256_storeu_si256((__m256i *)(out + y * 8U),
+                                    _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(ev, od), c2048), 12));
+                _mm256_storeu_si256((__m256i *)(out + (7U - y) * 8U),
+                                    _mm256_srai_epi32(_mm256_add_epi32(_mm256_sub_epi32(ev, od), c2048), 12));
+            }
+            return;
         }
-#else
+#endif
         int32_t t0[8], t1[8];
         int32_t t2 = (64 * in[16] + 64) >> 7;
         for (uint32_t x = 0U; x < 8U; ++x) {
@@ -872,7 +880,6 @@ static inline void zcvid_lh_dct8_inv_sparse(const int32_t in[64], uint32_t csbf,
                 out[(7U - y) * 8U + x] = (ev - od + 2048) >> 12;
             }
         }
-#endif
         return;
     }
 
@@ -891,37 +898,40 @@ static inline void zcvid_lh_dct8_inv_sparse(const int32_t in[64], uint32_t csbf,
                 }
             }
         }
-#if defined(__AVX2__)
-        const __m256i k1 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[1]);
-        const __m256i k2 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[2]);
-        const __m256i k3 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[3]);
-        const __m256i c64 = _mm256_set1_epi32(64);
-        const __m256i c2048 = _mm256_set1_epi32(2048);
-        __m256i t[4];
-        for (uint32_t v = 0U; v < 4U; ++v) {
-            const int32_t *row = in + v * 8U;
-            __m256i s = _mm256_add_epi32(
-                _mm256_add_epi32(_mm256_set1_epi32(64 * row[0]),
-                                 _mm256_mullo_epi32(_mm256_set1_epi32(row[1]), k1)),
-                _mm256_add_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(row[2]), k2),
-                                 _mm256_mullo_epi32(_mm256_set1_epi32(row[3]), k3)));
-            t[v] = _mm256_srai_epi32(_mm256_add_epi32(s, c64), 7);
+#if ZCVID_HAVE_AVX2
+        if (zcvid_cpu_has_avx2()) {
+            const __m256i k1 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[1]);
+            const __m256i k2 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[2]);
+            const __m256i k3 = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[3]);
+            const __m256i c64 = _mm256_set1_epi32(64);
+            const __m256i c2048 = _mm256_set1_epi32(2048);
+            __m256i t[4];
+            for (uint32_t v = 0U; v < 4U; ++v) {
+                const int32_t *row = in + v * 8U;
+                __m256i s = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_set1_epi32(64 * row[0]),
+                                     _mm256_mullo_epi32(_mm256_set1_epi32(row[1]), k1)),
+                    _mm256_add_epi32(_mm256_mullo_epi32(_mm256_set1_epi32(row[2]), k2),
+                                     _mm256_mullo_epi32(_mm256_set1_epi32(row[3]), k3)));
+                t[v] = _mm256_srai_epi32(_mm256_add_epi32(s, c64), 7);
+            }
+            __m256i b0 = _mm256_slli_epi32(t[0], 6);
+            static const int32_t k1y[4] = { 89, 75, 50, 18 };
+            static const int32_t k2y[4] = { 83, 36, -36, -83 };
+            static const int32_t k3y[4] = { 75, -18, -89, -50 };
+            for (uint32_t y = 0U; y < 4U; ++y) {
+                __m256i ev = _mm256_add_epi32(b0, _mm256_mullo_epi32(t[2], _mm256_set1_epi32(k2y[y])));
+                __m256i od = _mm256_add_epi32(
+                    _mm256_mullo_epi32(t[1], _mm256_set1_epi32(k1y[y])),
+                    _mm256_mullo_epi32(t[3], _mm256_set1_epi32(k3y[y])));
+                _mm256_storeu_si256((__m256i *)(out + y * 8U),
+                                    _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(ev, od), c2048), 12));
+                _mm256_storeu_si256((__m256i *)(out + (7U - y) * 8U),
+                                    _mm256_srai_epi32(_mm256_add_epi32(_mm256_sub_epi32(ev, od), c2048), 12));
+            }
+            return;
         }
-        __m256i b0 = _mm256_slli_epi32(t[0], 6);
-        static const int32_t k1y[4] = { 89, 75, 50, 18 };
-        static const int32_t k2y[4] = { 83, 36, -36, -83 };
-        static const int32_t k3y[4] = { 75, -18, -89, -50 };
-        for (uint32_t y = 0U; y < 4U; ++y) {
-            __m256i ev = _mm256_add_epi32(b0, _mm256_mullo_epi32(t[2], _mm256_set1_epi32(k2y[y])));
-            __m256i od = _mm256_add_epi32(
-                _mm256_mullo_epi32(t[1], _mm256_set1_epi32(k1y[y])),
-                _mm256_mullo_epi32(t[3], _mm256_set1_epi32(k3y[y])));
-            _mm256_storeu_si256((__m256i *)(out + y * 8U),
-                                _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(ev, od), c2048), 12));
-            _mm256_storeu_si256((__m256i *)(out + (7U - y) * 8U),
-                                _mm256_srai_epi32(_mm256_add_epi32(_mm256_sub_epi32(ev, od), c2048), 12));
-        }
-#else
+#endif
         int32_t t[4][8];
         for (uint32_t v = 0U; v < 4U; ++v) {
             const int32_t *row = in + v * 8U;
@@ -941,7 +951,6 @@ static inline void zcvid_lh_dct8_inv_sparse(const int32_t in[64], uint32_t csbf,
                 out[(7U - y) * 8U + x] = (ev - od + 2048) >> 12;
             }
         }
-#endif
         return;
     }
 
@@ -1056,31 +1065,11 @@ static inline uint32_t zcvid_lh_tq4_quant_fast(const int32_t w[16], const zcvid_
 }
 
 static inline uint32_t zcvid_lh_clz32(uint32_t x) {
-#if defined(__GNUC__) || defined(__clang__)
-    return (uint32_t)__builtin_clz(x);
-#elif defined(_MSC_VER)
-    unsigned long idx = 0;
-    _BitScanReverse(&idx, x);
-    return 31U - (uint32_t)idx;
-#else
-    uint32_t n = 0U;
-    while ((x & 0x80000000U) == 0U) { x <<= 1; n++; }
-    return n;
-#endif
+    return zcvid_clz32(x);
 }
 
 static inline uint32_t zcvid_lh_ctz32(uint32_t x) {
-#if defined(__GNUC__) || defined(__clang__)
-    return (uint32_t)__builtin_ctz(x);
-#elif defined(_MSC_VER)
-    unsigned long idx = 0;
-    _BitScanForward(&idx, x);
-    return (uint32_t)idx;
-#else
-    uint32_t n = 0U;
-    while ((x & 1U) == 0U) { x >>= 1; n++; }
-    return n;
-#endif
+    return zcvid_ctz32(x);
 }
 
 static inline uint32_t zcvid_lh_tq4_rate_q8_mask(const zcvid_lh_model_t *m, const int16_t lv[16],
@@ -1598,39 +1587,42 @@ static inline void zcvid_lh_spec_lrf_recon(const zcvid_lh_lrf_t *f, int32_t out[
         return;
     }
     const int32_t alpha = (int32_t)alpha64;
-#if defined(__AVX2__)
-    __m256i b_vec = _mm256_setzero_si256();
-    for (uint32_t u = 0U; u < 8U; ++u) {
-        int8_t vu = f->v[u];
-        if (vu == 0) continue;
-        __m256i row = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[u]);
-        b_vec = (vu > 0) ? _mm256_add_epi32(b_vec, row) : _mm256_sub_epi32(b_vec, row);
-    }
-    __m256i ab = _mm256_mullo_epi32(b_vec, _mm256_set1_epi32(alpha));
-    __m256i c64 = _mm256_set1_epi32(64);
-    __m256i t_pos = _mm256_srai_epi32(_mm256_add_epi32(ab, c64), 7);
-    __m256i t_neg = _mm256_srai_epi32(_mm256_sub_epi32(c64, ab), 7);
+#if ZCVID_HAVE_AVX2
+    if (zcvid_cpu_has_avx2()) {
+        __m256i b_vec = _mm256_setzero_si256();
+        for (uint32_t u = 0U; u < 8U; ++u) {
+            int8_t vu = f->v[u];
+            if (vu == 0) continue;
+            __m256i row = _mm256_loadu_si256((const __m256i *)k_hevc_dct8[u]);
+            b_vec = (vu > 0) ? _mm256_add_epi32(b_vec, row) : _mm256_sub_epi32(b_vec, row);
+        }
+        __m256i ab = _mm256_mullo_epi32(b_vec, _mm256_set1_epi32(alpha));
+        __m256i c64 = _mm256_set1_epi32(64);
+        __m256i t_pos = _mm256_srai_epi32(_mm256_add_epi32(ab, c64), 7);
+        __m256i t_neg = _mm256_srai_epi32(_mm256_sub_epi32(c64, ab), 7);
 
-    __m256i cp_vec = _mm256_setzero_si256();
-    __m256i cn_vec = _mm256_setzero_si256();
-    for (uint32_t v = 0U; v < 8U; ++v) {
-        int8_t uv = f->u[v];
-        if (uv > 0) cp_vec = _mm256_add_epi32(cp_vec, _mm256_loadu_si256((const __m256i *)k_hevc_dct8[v]));
-        else if (uv < 0) cn_vec = _mm256_add_epi32(cn_vec, _mm256_loadu_si256((const __m256i *)k_hevc_dct8[v]));
-    }
-    int32_t c_pos[8], c_neg[8];
-    _mm256_storeu_si256((__m256i *)c_pos, cp_vec);
-    _mm256_storeu_si256((__m256i *)c_neg, cn_vec);
+        __m256i cp_vec = _mm256_setzero_si256();
+        __m256i cn_vec = _mm256_setzero_si256();
+        for (uint32_t v = 0U; v < 8U; ++v) {
+            int8_t uv = f->u[v];
+            if (uv > 0) cp_vec = _mm256_add_epi32(cp_vec, _mm256_loadu_si256((const __m256i *)k_hevc_dct8[v]));
+            else if (uv < 0) cn_vec = _mm256_add_epi32(cn_vec, _mm256_loadu_si256((const __m256i *)k_hevc_dct8[v]));
+        }
+        int32_t c_pos[8], c_neg[8];
+        _mm256_storeu_si256((__m256i *)c_pos, cp_vec);
+        _mm256_storeu_si256((__m256i *)c_neg, cn_vec);
 
-    const __m256i c2048 = _mm256_set1_epi32(2048);
-    for (uint32_t y = 0U; y < 8U; ++y) {
-        __m256i s = _mm256_add_epi32(
-            _mm256_mullo_epi32(t_pos, _mm256_set1_epi32(c_pos[y])),
-            _mm256_mullo_epi32(t_neg, _mm256_set1_epi32(c_neg[y])));
-        _mm256_storeu_si256((__m256i *)(out + y * 8U),
-                            _mm256_srai_epi32(_mm256_add_epi32(s, c2048), 12));
+        const __m256i c2048 = _mm256_set1_epi32(2048);
+        for (uint32_t y = 0U; y < 8U; ++y) {
+            __m256i s = _mm256_add_epi32(
+                _mm256_mullo_epi32(t_pos, _mm256_set1_epi32(c_pos[y])),
+                _mm256_mullo_epi32(t_neg, _mm256_set1_epi32(c_neg[y])));
+            _mm256_storeu_si256((__m256i *)(out + y * 8U),
+                                _mm256_srai_epi32(_mm256_add_epi32(s, c2048), 12));
+        }
+        return;
     }
-#else
+#endif
     int32_t b[8] = {0};
     for (uint32_t u = 0U; u < 8U; ++u) {
         int8_t vu = f->v[u];
@@ -1658,7 +1650,6 @@ static inline void zcvid_lh_spec_lrf_recon(const zcvid_lh_lrf_t *f, int32_t out[
             out[y * 8U + x] = (t_pos[x] * cp + t_neg[x] * cn + 2048) >> 12;
         }
     }
-#endif
 }
 
 /* Exact globally optimal 1D ternary projection on p[0..7] minimizing
@@ -1827,7 +1818,7 @@ static inline void zcvid_lh_opt_ternary_1d_i32(const int32_t p[8], int8_t out_u[
     }
 }
 
-#if defined(__AVX2__)
+#if ZCVID_HAVE_AVX2
 static inline int32_t zcvid_lh_hsum_epi32_avx2(__m256i v) {
     __m128i lo = _mm256_castsi256_si128(v);
     __m128i hi = _mm256_extracti128_si256(v, 1);
@@ -1844,30 +1835,34 @@ static void zcvid_lh_fit_lrf_fast(const int32_t r[64], const zcvid_lh_step_lut_t
     uint32_t best_row = 0U;
     int64_t best_e = 0;
 
-#if defined(__AVX2__)
+#if ZCVID_HAVE_AVX2
+    const bool use_avx2 = (zcvid_cpu_has_avx2() != 0);
     __m256i rows[8];
-    for (uint32_t y = 0U; y < 8U; ++y) {
-        rows[y] = _mm256_loadu_si256((const __m256i *)(r + y * 8U));
-        __m256i sq = _mm256_mullo_epi32(rows[y], rows[y]);
-        int64_t e = (int64_t)(uint32_t)zcvid_lh_hsum_epi32_avx2(sq);
-        if (e > best_e) {
-            best_e = e;
-            best_row = y;
+    if (use_avx2) {
+        for (uint32_t y = 0U; y < 8U; ++y) {
+            rows[y] = _mm256_loadu_si256((const __m256i *)(r + y * 8U));
+            __m256i sq = _mm256_mullo_epi32(rows[y], rows[y]);
+            int64_t e = (int64_t)(uint32_t)zcvid_lh_hsum_epi32_avx2(sq);
+            if (e > best_e) {
+                best_e = e;
+                best_row = y;
+            }
         }
-    }
-#else
-    for (uint32_t y = 0U; y < 8U; ++y) {
-        int64_t e = 0;
-        for (uint32_t x = 0U; x < 8U; ++x) {
-            int64_t rv = (int64_t)r[y * 8U + x];
-            e += rv * rv;
-        }
-        if (e > best_e) {
-            best_e = e;
-            best_row = y;
-        }
-    }
+    } else
 #endif
+    {
+        for (uint32_t y = 0U; y < 8U; ++y) {
+            int64_t e = 0;
+            for (uint32_t x = 0U; x < 8U; ++x) {
+                int64_t rv = (int64_t)r[y * 8U + x];
+                e += rv * rv;
+            }
+            if (e > best_e) {
+                best_e = e;
+                best_row = y;
+            }
+        }
+    }
     if (best_e == 0) return;
 
     int8_t u[8], v[8];
@@ -1878,36 +1873,39 @@ static void zcvid_lh_fit_lrf_fast(const int32_t r[64], const zcvid_lh_step_lut_t
         int8_t v_prev[8];
         memcpy(v_prev, v, 8U);
         int32_t pu[8];
-#if defined(__AVX2__)
-        __m256i vv = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)v));
-        for (uint32_t y = 0U; y < 8U; ++y) {
-            pu[y] = zcvid_lh_hsum_epi32_avx2(_mm256_mullo_epi32(rows[y], vv));
-        }
-        zcvid_lh_opt_ternary_1d_i32(pu, u);
+#if ZCVID_HAVE_AVX2
+        if (use_avx2) {
+            __m256i vv = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)v));
+            for (uint32_t y = 0U; y < 8U; ++y) {
+                pu[y] = zcvid_lh_hsum_epi32_avx2(_mm256_mullo_epi32(rows[y], vv));
+            }
+            zcvid_lh_opt_ternary_1d_i32(pu, u);
 
-        __m256i acc = _mm256_setzero_si256();
-        for (uint32_t y = 0U; y < 8U; ++y) {
-            if (u[y] > 0) acc = _mm256_add_epi32(acc, rows[y]);
-            else if (u[y] < 0) acc = _mm256_sub_epi32(acc, rows[y]);
-        }
-        _mm256_storeu_si256((__m256i *)pv, acc);
-#else
-        for (uint32_t y = 0U; y < 8U; ++y) {
-            int32_t s = 0;
-            for (uint32_t x = 0U; x < 8U; ++x) s += r[y * 8U + x] * (int32_t)v[x];
-            pu[y] = s;
-        }
-        zcvid_lh_opt_ternary_1d_i32(pu, u);
+            __m256i acc = _mm256_setzero_si256();
+            for (uint32_t y = 0U; y < 8U; ++y) {
+                if (u[y] > 0) acc = _mm256_add_epi32(acc, rows[y]);
+                else if (u[y] < 0) acc = _mm256_sub_epi32(acc, rows[y]);
+            }
+            _mm256_storeu_si256((__m256i *)pv, acc);
+        } else
+#endif
+        {
+            for (uint32_t y = 0U; y < 8U; ++y) {
+                int32_t s = 0;
+                for (uint32_t x = 0U; x < 8U; ++x) s += r[y * 8U + x] * (int32_t)v[x];
+                pu[y] = s;
+            }
+            zcvid_lh_opt_ternary_1d_i32(pu, u);
 
-        memset(pv, 0, sizeof(pv));
-        for (uint32_t y = 0U; y < 8U; ++y) {
-            if (u[y] > 0) {
-                for (uint32_t x = 0U; x < 8U; ++x) pv[x] += r[y * 8U + x];
-            } else if (u[y] < 0) {
-                for (uint32_t x = 0U; x < 8U; ++x) pv[x] -= r[y * 8U + x];
+            memset(pv, 0, sizeof(pv));
+            for (uint32_t y = 0U; y < 8U; ++y) {
+                if (u[y] > 0) {
+                    for (uint32_t x = 0U; x < 8U; ++x) pv[x] += r[y * 8U + x];
+                } else if (u[y] < 0) {
+                    for (uint32_t x = 0U; x < 8U; ++x) pv[x] -= r[y * 8U + x];
+                }
             }
         }
-#endif
         zcvid_lh_opt_ternary_1d_i32(pv, v);
         if (memcmp(v, v_prev, 8U) == 0) break;
     }
@@ -2337,20 +2335,22 @@ static inline uint32_t zcvid_lh_load_sb_fast(const uint8_t *src, const uint8_t *
                                              uint32_t stride, uint32_t bx, uint32_t by,
                                              int32_t src_i32[64], int32_t pred_i32[64],
                                              int32_t res[64]) {
-#if defined(__AVX2__)
-    __m256i sse_acc = _mm256_setzero_si256();
-    for (uint32_t y = 0U; y < 8U; ++y) {
-        size_t off = (size_t)(by + y) * stride + bx;
-        __m256i sv = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(src + off)));
-        __m256i pv = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(pred + off)));
-        __m256i rv = _mm256_sub_epi32(sv, pv);
-        _mm256_storeu_si256((__m256i *)(src_i32 + y * 8U), sv);
-        _mm256_storeu_si256((__m256i *)(pred_i32 + y * 8U), pv);
-        _mm256_storeu_si256((__m256i *)(res + y * 8U), rv);
-        sse_acc = _mm256_add_epi32(sse_acc, _mm256_mullo_epi32(rv, rv));
+#if ZCVID_HAVE_AVX2
+    if (zcvid_cpu_has_avx2()) {
+        __m256i sse_acc = _mm256_setzero_si256();
+        for (uint32_t y = 0U; y < 8U; ++y) {
+            size_t off = (size_t)(by + y) * stride + bx;
+            __m256i sv = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(src + off)));
+            __m256i pv = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(pred + off)));
+            __m256i rv = _mm256_sub_epi32(sv, pv);
+            _mm256_storeu_si256((__m256i *)(src_i32 + y * 8U), sv);
+            _mm256_storeu_si256((__m256i *)(pred_i32 + y * 8U), pv);
+            _mm256_storeu_si256((__m256i *)(res + y * 8U), rv);
+            sse_acc = _mm256_add_epi32(sse_acc, _mm256_mullo_epi32(rv, rv));
+        }
+        return (uint32_t)zcvid_lh_hsum_epi32_avx2(sse_acc);
     }
-    return (uint32_t)zcvid_lh_hsum_epi32_avx2(sse_acc);
-#else
+#endif
     uint32_t sse = 0U;
     for (uint32_t y = 0U; y < 8U; ++y) {
         size_t off = (size_t)(by + y) * stride + bx;
@@ -2365,26 +2365,27 @@ static inline uint32_t zcvid_lh_load_sb_fast(const uint8_t *src, const uint8_t *
         }
     }
     return sse;
-#endif
 }
 
 static inline uint32_t zcvid_lh_sb_sse_clamp_i32(const int32_t src_i32[64],
                                                  const int32_t pred_i32[64],
                                                  const int32_t delta[64]) {
-#if defined(__AVX2__)
-    const __m256i zero = _mm256_setzero_si256();
-    const __m256i c255 = _mm256_set1_epi32(255);
-    __m256i acc = _mm256_setzero_si256();
-    for (uint32_t y = 0U; y < 8U; ++y) {
-        __m256i s = _mm256_loadu_si256((const __m256i *)(src_i32 + y * 8U));
-        __m256i p = _mm256_loadu_si256((const __m256i *)(pred_i32 + y * 8U));
-        __m256i d = _mm256_loadu_si256((const __m256i *)(delta + y * 8U));
-        __m256i r = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(p, d), zero), c255);
-        __m256i e = _mm256_sub_epi32(s, r);
-        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(e, e));
+#if ZCVID_HAVE_AVX2
+    if (zcvid_cpu_has_avx2()) {
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i c255 = _mm256_set1_epi32(255);
+        __m256i acc = _mm256_setzero_si256();
+        for (uint32_t y = 0U; y < 8U; ++y) {
+            __m256i s = _mm256_loadu_si256((const __m256i *)(src_i32 + y * 8U));
+            __m256i p = _mm256_loadu_si256((const __m256i *)(pred_i32 + y * 8U));
+            __m256i d = _mm256_loadu_si256((const __m256i *)(delta + y * 8U));
+            __m256i r = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(p, d), zero), c255);
+            __m256i e = _mm256_sub_epi32(s, r);
+            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(e, e));
+        }
+        return (uint32_t)zcvid_lh_hsum_epi32_avx2(acc);
     }
-    return (uint32_t)zcvid_lh_hsum_epi32_avx2(acc);
-#else
+#endif
     uint32_t sse = 0U;
     for (uint32_t i = 0U; i < 64U; ++i) {
         int32_t r = zcvid_dec_clamp_i32(pred_i32[i] + delta[i], 0, 255);
@@ -2392,7 +2393,6 @@ static inline uint32_t zcvid_lh_sb_sse_clamp_i32(const int32_t src_i32[64],
         sse += (uint32_t)(e * e);
     }
     return sse;
-#endif
 }
 
 static inline void zcvid_lh_store_sb_clamp_u8(const uint8_t *pred, uint32_t stride,
@@ -2405,28 +2405,30 @@ static inline void zcvid_lh_store_sb_clamp_u8(const uint8_t *pred, uint32_t stri
         }
         return;
     }
-#if defined(__AVX2__)
-    const __m256i zero = _mm256_setzero_si256();
-    const __m256i c255 = _mm256_set1_epi32(255);
-    for (uint32_t y = 0U; y < 8U; ++y) {
-        size_t off = (size_t)(by + y) * stride + bx;
-        __m256i pv = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(pred + off)));
-        __m256i dv = _mm256_loadu_si256((const __m256i *)(delta + y * 8U));
-        __m256i rv = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(pv, dv), zero), c255);
-        __m128i lo = _mm256_castsi256_si128(rv);
-        __m128i hi = _mm256_extracti128_si256(rv, 1);
-        __m128i p16 = _mm_packus_epi32(lo, hi);
-        __m128i p8 = _mm_packus_epi16(p16, p16);
-        _mm_storel_epi64((__m128i *)(out_rec + off), p8);
+#if ZCVID_HAVE_AVX2
+    if (zcvid_cpu_has_avx2()) {
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i c255 = _mm256_set1_epi32(255);
+        for (uint32_t y = 0U; y < 8U; ++y) {
+            size_t off = (size_t)(by + y) * stride + bx;
+            __m256i pv = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(pred + off)));
+            __m256i dv = _mm256_loadu_si256((const __m256i *)(delta + y * 8U));
+            __m256i rv = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(pv, dv), zero), c255);
+            __m128i lo = _mm256_castsi256_si128(rv);
+            __m128i hi = _mm256_extracti128_si256(rv, 1);
+            __m128i p16 = _mm_packus_epi32(lo, hi);
+            __m128i p8 = _mm_packus_epi16(p16, p16);
+            _mm_storel_epi64((__m128i *)(out_rec + off), p8);
+        }
+        return;
     }
-#else
+#endif
     for (uint32_t y = 0U; y < 8U; ++y) {
         size_t off = (size_t)(by + y) * stride + bx;
         for (uint32_t x = 0U; x < 8U; ++x) {
             out_rec[off + x] = (uint8_t)zcvid_dec_clamp_i32((int32_t)pred[off + x] + delta[y * 8U + x], 0, 255);
         }
     }
-#endif
 }
 
 static inline uint32_t zcvid_lh_quad_sse_clamp_i32(const int32_t src_i32[64],
@@ -3204,13 +3206,7 @@ static int zcvid_lh_decode_frame(const uint8_t *bs, size_t len, const uint8_t *p
 
 #define ZCVID_LH_MT_MAX_THREADS 24U
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#define ZCVID_LH_CPU_RELAX() _mm_pause()
-#elif defined(__x86_64__) || defined(__i386__)
-#define ZCVID_LH_CPU_RELAX() __builtin_ia32_pause()
-#else
-#define ZCVID_LH_CPU_RELAX() ((void)0)
-#endif
+#define ZCVID_LH_CPU_RELAX() ZCVID_CPU_RELAX()
 
 typedef enum {
     ZCVID_LH_MT_OP_NONE   = 0,
@@ -3414,7 +3410,7 @@ static bool zcvid_lh_mt_ensure_scratch(zcvid_lh_mt_pool_t *p, uint32_t w, uint32
     return true;
 }
 
-static bool zcvid_lh_mt_pool_init(zcvid_lh_mt_pool_t *p, uint32_t num_threads,
+static inline bool zcvid_lh_mt_pool_init(zcvid_lh_mt_pool_t *p, uint32_t num_threads,
                                   uint32_t max_w, uint32_t max_h) {
     if (!p) return false;
     memset(p, 0, sizeof(*p));
@@ -3471,7 +3467,7 @@ static bool zcvid_lh_mt_pool_init(zcvid_lh_mt_pool_t *p, uint32_t num_threads,
     return true;
 }
 
-static void zcvid_lh_mt_pool_destroy(zcvid_lh_mt_pool_t *p) {
+static inline void zcvid_lh_mt_pool_destroy(zcvid_lh_mt_pool_t *p) {
     if (!p || p->num_threads == 0U) return;
     if (p->num_threads > 1U) {
         zcvid_lh_mt_dispatch(p, ZCVID_LH_MT_OP_QUIT);
@@ -3500,7 +3496,7 @@ static void zcvid_lh_mt_pool_destroy(zcvid_lh_mt_pool_t *p) {
     p->num_threads = 0U;
 }
 
-static size_t zcvid_lh_mt_encode_frame(zcvid_lh_mt_pool_t *p, zcvid_lh_codec_t codec,
+static inline size_t zcvid_lh_mt_encode_frame(zcvid_lh_mt_pool_t *p, zcvid_lh_codec_t codec,
                                        const uint8_t *src, const uint8_t *pred,
                                        uint32_t w, uint32_t h, uint32_t qp, bool is_inter,
                                        uint8_t *out_bs, size_t out_cap, uint8_t *out_rec,
@@ -3567,7 +3563,7 @@ static size_t zcvid_lh_mt_encode_frame(zcvid_lh_mt_pool_t *p, zcvid_lh_codec_t c
     return pos;
 }
 
-static int zcvid_lh_mt_decode_frame(zcvid_lh_mt_pool_t *p, const uint8_t *bs, size_t len,
+static inline int zcvid_lh_mt_decode_frame(zcvid_lh_mt_pool_t *p, const uint8_t *bs, size_t len,
                                     const uint8_t *pred, uint32_t w, uint32_t h,
                                     uint8_t *out_dec) {
     if (!p || p->num_threads == 0U || !bs || !pred || !out_dec || len < 16U ||

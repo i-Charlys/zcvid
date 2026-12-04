@@ -10,6 +10,7 @@
 #define ZCRUDP_ZCVID_MT_H
 
 #include "zcvid_codec.h"
+#include "zcvid_simd.h"
 #include <stdatomic.h>
 
 #if defined(_WIN32)
@@ -36,15 +37,8 @@ extern "C" {
 
 #define ZCRUDP_ZCVID_MT_MAX_THREADS 16U
 
-/* Spin-wait hint, portable across GCC/Clang and MSVC, x86 and others. */
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <immintrin.h>
-#define ZCRUDP_MT_CPU_RELAX() _mm_pause()
-#elif defined(__x86_64__) || defined(__i386__)
-#define ZCRUDP_MT_CPU_RELAX() __builtin_ia32_pause()
-#else
-#define ZCRUDP_MT_CPU_RELAX() ((void)0)
-#endif
+/* Spin-wait hint, portable across GCC/Clang and MSVC, x86, ARM, and RISC-V. */
+#define ZCRUDP_MT_CPU_RELAX() ZCVID_CPU_RELAX()
 
 typedef enum {
     ZCRUDP_MT_OP_NONE = 0,

@@ -305,11 +305,8 @@ void Dct8Inv1D(inout int x0, inout int x1, inout int x2, inout int x3,
 
 // 0: both coordinates even, 1: both odd, 2: mixed.
 uint TqClass(uint r) {
-    uint i = r >> 2;
-    uint j = r & 3u;
-    if (((i | j) & 1u) == 0u) return 0u;
-    if ((i & j & 1u) != 0u) return 1u;
-    return 2u;
+    uint p = ((r >> 2) & 1u) + (r & 1u);
+    return ((p & 1u) << 1) | (p >> 1);
 }
 
 int TqDequant(int level, uint r, uint qp) {
@@ -347,10 +344,13 @@ uint RefWordAt(int x, int y) {
 
 // Taps (sum 64) for a quarter-pel phase; phase 0 is the identity.
 int4 TapsQ(int f) {
-    if (f == 1) return int4(-4, 54, 16, -2);
-    if (f == 2) return int4(-4, 36, 36, -4);
-    if (f == 3) return int4(-2, 16, 54, -4);
-    return int4(0, 64, 0, 0);
+    static const int4 TAPS_Q[4] = {
+        int4( 0, 64,  0,  0),
+        int4(-4, 54, 16, -2),
+        int4(-4, 36, 36, -4),
+        int4(-2, 16, 54, -4)
+    };
+    return TAPS_Q[(uint)f & 3u];
 }
 
 uint FetchRefQ(uint px, uint py, int2 mvq) {
@@ -386,6 +386,44 @@ uint FetchRefQ(uint px, uint py, int2 mvq) {
            (uint)clamp((acc0 + 2048) >> 12, 0, 255) |
            ((uint)clamp((acc1 + 2048) >> 12, 0, 255) << 8) |
            ((uint)clamp((acc2 + 2048) >> 12, 0, 255) << 16);
+}
+
+// Bit-exact luma-only 4-tap HEVC fetch (3x less ALU than full YCbCr FetchRefQ).
+int FetchRefQY(uint px, uint py, int2 mvq) {
+    int sxq = (int)px * 4 - mvq.x;
+    int syq = (int)py * 4 - mvq.y;
+    int ix = sxq >> 2;
+    int iy = syq >> 2;
+    int fx = sxq & 3;
+    int fy = syq & 3;
+    if ((fx | fy) == 0) return (int)(RefWordAt(ix, iy) & 0xFFu);
+    int4 tx = TapsQ(fx);
+    int4 ty = TapsQ(fy);
+    if (fy == 0) {
+        int h = tx.x * (int)(RefWordAt(ix - 1, iy) & 0xFFu) +
+                tx.y * (int)(RefWordAt(ix,     iy) & 0xFFu) +
+                tx.z * (int)(RefWordAt(ix + 1, iy) & 0xFFu) +
+                tx.w * (int)(RefWordAt(ix + 2, iy) & 0xFFu);
+        return clamp((h + 32) >> 6, 0, 255);
+    }
+    if (fx == 0) {
+        int v = ty.x * (int)(RefWordAt(ix, iy - 1) & 0xFFu) +
+                ty.y * (int)(RefWordAt(ix, iy    ) & 0xFFu) +
+                ty.z * (int)(RefWordAt(ix, iy + 1) & 0xFFu) +
+                ty.w * (int)(RefWordAt(ix, iy + 2) & 0xFFu);
+        return clamp((v + 32) >> 6, 0, 255);
+    }
+    int acc = 0;
+    [loop] for (int j = 0; j < 4; j++) {
+        int tv = (j == 0) ? ty.x : (j == 1) ? ty.y : (j == 2) ? ty.z : ty.w;
+        int ry = iy - 1 + j;
+        int h = tx.x * (int)(RefWordAt(ix - 1, ry) & 0xFFu) +
+                tx.y * (int)(RefWordAt(ix,     ry) & 0xFFu) +
+                tx.z * (int)(RefWordAt(ix + 1, ry) & 0xFFu) +
+                tx.w * (int)(RefWordAt(ix + 2, ry) & 0xFFu);
+        acc += tv * h;
+    }
+    return clamp((acc + 2048) >> 12, 0, 255);
 }
 
 // Tile vector in quarter pels, whatever unit this frame uses.
@@ -1158,8 +1196,8 @@ void CSMvSmooth(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint fpx = min(tx * 32u + 2u + si * 4u, width - 1u);
     uint fpy = min(ty * 32u + 2u + sj * 4u, height - 1u);
     int fcy = LumaOf(g_src_rgba.Load(int3((int)fpx, (int)fpy, 0)).rgb);
-    int ry0 = (int)(FetchRefQ(fpx, fpy, MvQ(m0)) & 0xFFu);
-    int rym = (int)(FetchRefQ(fpx, fpy, MvQ(m_med)) & 0xFFu);
+    int ry0 = FetchRefQY(fpx, fpy, MvQ(m0));
+    int rym = FetchRefQY(fpx, fpy, MvQ(m_med));
     // Max 64-sample SAD is 64 * 255 = 16320 < 65535 -> pack both in 1 uint32.
     gs_sad_red[gtid.x] = ((uint)abs(fcy - ry0) << 16) | (uint)abs(fcy - rym);
     GroupMemoryBarrierWithGroupSync();
@@ -1187,9 +1225,12 @@ void CSMvSmooth(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 // Dispatched with (tiles_x, tiles_y, 1), 64 threads = 4 quadrants x 16 lanes.
 // Reads smoothed 32x32 MVs from g_prev_mvs (t5), writes 16x16 MVs to
 // g_tile_mvs (u1) of stride mv16_x = (width + 15) >> 4.
-// Only splits a 16x16 quadrant away from its parent 32x32 MV when closed-loop
-// SAD drops by more than the QP-scaled RDO split penalty.
+// Uses luma-only FetchRefQY through Turing L1/Tex cache, 1-barrier 16-lane
+// quadrant reductions, lossless RDO early-outs, and candidate deduplication.
 // =========================================================================
+groupshared uint gs_sub_red[512]; // 4 quadrants x 8 candidate slots x 16 lanes
+groupshared uint gs_sub_flag[4];
+
 [numthreads(64, 1, 1)]
 void CSSubTileMV(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint tx = gid.x;
@@ -1203,19 +1244,6 @@ void CSSubTileMV(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     int2 mR = g_prev_mvs[ty * tiles_x + min(tx + 1u, tiles_x - 1u)];
     int2 mU = g_prev_mvs[((ty > 0u) ? ty - 1u : ty) * tiles_x + tx];
     int2 mD = g_prev_mvs[min(ty + 1u, tiles_y - 1u) * tiles_x + tx];
-
-    int2 cands[10];
-    cands[0] = m0;
-    cands[1] = int2(0, 0);
-    cands[2] = mL;
-    cands[3] = mR;
-    cands[4] = mU;
-    cands[5] = mD;
-    int hstep = qpel ? 2 : 1;
-    cands[6] = m0 + int2( hstep, 0);
-    cands[7] = m0 + int2(-hstep, 0);
-    cands[8] = m0 + int2(0,  hstep);
-    cands[9] = m0 + int2(0, -hstep);
 
     uint q    = gtid.x >> 4;
     uint lane = gtid.x & 15u;
@@ -1238,120 +1266,210 @@ void CSSubTileMV(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     int cy0 = LumaOf(g_src_rgba.Load(int3((int)px0, (int)py0, 0)).rgb);
     int cy1 = LumaOf(g_src_rgba.Load(int3((int)px1, (int)py1, 0)).rgb);
 
-    // Evaluate parent 32x32 MV (slot 0)
+    // Step 0: Evaluate parent 32x32 MV (m0) first with ONE single barrier.
     int2 mq0 = MvQ(m0);
-    uint sad_lane0 = 0u;
+    uint s_m0 = 0u;
     if (q_valid) {
-        int r0 = (int)(FetchRefQ(px0, py0, mq0) & 0xFFu);
-        int r1 = (int)(FetchRefQ(px1, py1, mq0) & 0xFFu);
-        sad_lane0 = (uint)(abs(cy0 - r0) + abs(cy1 - r1));
+        s_m0 = (uint)(abs(cy0 - FetchRefQY(px0, py0, mq0)) + abs(cy1 - FetchRefQY(px1, py1, mq0)));
     }
-    gs_sad_red[gtid.x] = sad_lane0;
-    GroupMemoryBarrierWithGroupSync();
-    if (lane < 8u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 8u];
-    GroupMemoryBarrierWithGroupSync();
-    if (lane < 4u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 4u];
-    GroupMemoryBarrierWithGroupSync();
-    if (lane < 2u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 2u];
-    GroupMemoryBarrierWithGroupSync();
-
-    uint sad_self = gs_sad_red[(q << 4)] + gs_sad_red[(q << 4) + 1u];
-    uint best_score = sad_self;
-    int2 best_mv = m0;
-
-    // Stage 1: merge (0,0,L,R,U,D) + half-pel bridge (+-2 qpel).
-    [loop] for (uint k = 1u; k < 10u; k++) {
-        int2 ck = cands[k];
-        if (ck.x == m0.x && ck.y == m0.y) continue;
-        if (abs(ck.x) > 508 || abs(ck.y) > 508) continue;
-
-        uint s = 0u;
-        if (q_valid) {
-            int2 mq = MvQ(ck);
-            int r0 = (int)(FetchRefQ(px0, py0, mq) & 0xFFu);
-            int r1 = (int)(FetchRefQ(px1, py1, mq) & 0xFFu);
-            s = (uint)(abs(cy0 - r0) + abs(cy1 - r1));
-        }
-        gs_sad_red[gtid.x] = s;
-        GroupMemoryBarrierWithGroupSync();
-        if (lane < 8u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 8u];
-        GroupMemoryBarrierWithGroupSync();
-        if (lane < 4u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 4u];
-        GroupMemoryBarrierWithGroupSync();
-        if (lane < 2u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 2u];
-        GroupMemoryBarrierWithGroupSync();
-
-        if (lane == 0u && q_valid) {
-            uint qsad = gs_sad_red[gtid.x] + gs_sad_red[gtid.x + 1u];
-            uint l1m = (uint)(abs(ck.x - m0.x) + abs(ck.y - m0.y));
-            uint pen = (l1m <= 2u) ? (12u + tq_qp) : (48u + tq_qp * 2u);
-            uint score = qsad + pen;
-            if (score < best_score) {
-                best_score = score;
-                best_mv = ck;
+    gs_sad_red[gtid.x] = s_m0;
+    if (gtid.x == 0u) {
+        int2 raw_m[5] = { int2(0, 0), mL, mR, mU, mD };
+        int2 u_m[5];
+        uint nm = 0u;
+        [unroll] for (uint ri = 0u; ri < 5u; ri++) {
+            int2 ck = raw_m[ri];
+            if (ck.x == m0.x && ck.y == m0.y) continue;
+            if (abs(ck.x) > 508 || abs(ck.y) > 508) continue;
+            bool dup = false;
+            [unroll] for (uint ui = 0u; ui < 5u; ui++) {
+                if (ui < nm && u_m[ui].x == ck.x && u_m[ui].y == ck.y) dup = true;
+            }
+            if (!dup) {
+                u_m[nm] = ck;
+                gs_cand_mv[nm] = ck;
+                nm++;
             }
         }
-        GroupMemoryBarrierWithGroupSync();
+        gs_cand_mv[7] = int2((int)nm, 0);
+    }
+    if (lane == 0u) gs_sub_flag[q] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint min_qpel_pen = 8u + (tq_qp >> 1);
+    uint min_merge_pen = 12u + tq_qp;
+    uint best_score = 0u;
+    int2 best_mv = m0;
+    if (lane == 0u && q_valid) {
+        uint qb = q * 16u;
+        best_score = gs_sad_red[qb] + gs_sad_red[qb + 1u] + gs_sad_red[qb + 2u] + gs_sad_red[qb + 3u] +
+                     gs_sad_red[qb + 4u] + gs_sad_red[qb + 5u] + gs_sad_red[qb + 6u] + gs_sad_red[qb + 7u] +
+                     gs_sad_red[qb + 8u] + gs_sad_red[qb + 9u] + gs_sad_red[qb + 10u] + gs_sad_red[qb + 11u] +
+                     gs_sad_red[qb + 12u] + gs_sad_red[qb + 13u] + gs_sad_red[qb + 14u] + gs_sad_red[qb + 15u];
+        gs_cand_mv[8u + q] = m0;
+        gs_sad_red[q * 16u] = best_score;
+        if (best_score > min_qpel_pen) gs_sub_flag[q] = (best_score > min_merge_pen) ? 2u : 1u;
+    }
+    uint nm_cands = (uint)gs_cand_mv[7].x;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Lossless early exit: if m0 already beats all Stage 1 + Stage 2 penalty floors in all 4 quadrants.
+    uint any_flag = gs_sub_flag[0] | gs_sub_flag[1] | gs_sub_flag[2] | gs_sub_flag[3];
+    if (any_flag == 0u) {
+        if (lane == 0u && q_valid) g_tile_mvs[my * mv16_x + mx] = m0;
+        return;
     }
 
-    // Stage 2: broadcast Stage-1 quadrant winner across all 16 lanes and run
-    // closed-loop 8-neighbor +-1 qpel lock around it.
-    if (qpel) {
-        if (lane == 0u) {
-            gs_cand_mv[q] = best_mv;
-            gs_sad_red[60u + q] = (best_mv.x == m0.x && best_mv.y == m0.y) ? best_score : (best_score - ((uint)(abs(best_mv.x - m0.x) + abs(best_mv.y - m0.y)) <= 2u ? (12u + tq_qp) : (48u + tq_qp * 2u)));
+    // Stage 1: only quadrants above min_merge_pen (flag == 2) evaluate unique merges, then +-hstep bridges.
+    if ((any_flag & 2u) != 0u) {
+        uint qb_red = q * 80u;
+        if (nm_cands > 0u) {
+            bool need_s1 = q_valid && (gs_sub_flag[q] == 2u);
+            [loop] for (uint mi = 0u; mi < nm_cands; mi++) {
+                uint sm = 0u;
+                if (need_s1) {
+                    int2 mq = MvQ(gs_cand_mv[mi]);
+                    sm = (uint)(abs(cy0 - FetchRefQY(px0, py0, mq)) + abs(cy1 - FetchRefQY(px1, py1, mq)));
+                }
+                gs_sub_red[qb_red + mi * 16u + lane] = sm;
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            if (lane < nm_cands && need_s1) {
+                uint sb = qb_red + lane * 16u;
+                gs_sad_red[q * 16u + 1u + lane] =
+                    gs_sub_red[sb] + gs_sub_red[sb + 1u] + gs_sub_red[sb + 2u] + gs_sub_red[sb + 3u] +
+                    gs_sub_red[sb + 4u] + gs_sub_red[sb + 5u] + gs_sub_red[sb + 6u] + gs_sub_red[sb + 7u] +
+                    gs_sub_red[sb + 8u] + gs_sub_red[sb + 9u] + gs_sub_red[sb + 10u] + gs_sub_red[sb + 11u] +
+                    gs_sub_red[sb + 12u] + gs_sub_red[sb + 13u] + gs_sub_red[sb + 14u] + gs_sub_red[sb + 15u];
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            if (lane == 0u && need_s1) {
+                best_score = gs_sad_red[q * 16u];
+                best_mv = gs_cand_mv[8u + q];
+                [loop] for (uint mi2 = 0u; mi2 < nm_cands; mi2++) {
+                    int2 ck = gs_cand_mv[mi2];
+                    uint l1m = (uint)(abs(ck.x - m0.x) + abs(ck.y - m0.y));
+                    uint pen = (l1m <= 2u) ? (12u + tq_qp) : (48u + tq_qp * 2u);
+                    uint score = gs_sad_red[q * 16u + 1u + mi2] + pen;
+                    if (score < best_score) {
+                        best_score = score;
+                        best_mv = ck;
+                    }
+                }
+                gs_cand_mv[8u + q] = best_mv;
+                gs_sad_red[q * 16u] = best_score;
+                gs_sub_flag[q] = (best_score <= min_qpel_pen) ? 0u : ((best_score > min_merge_pen) ? 2u : 1u);
+            }
+            GroupMemoryBarrierWithGroupSync();
         }
-        GroupMemoryBarrierWithGroupSync();
 
-        int2 center_mv = gs_cand_mv[q];
-        uint base_sad  = gs_sad_red[60u + q];
-        uint base_pen  = (center_mv.x == m0.x && center_mv.y == m0.y) ? 0u
-                       : (((uint)(abs(center_mv.x - m0.x) + abs(center_mv.y - m0.y)) <= 2u) ? (12u + tq_qp) : (48u + tq_qp * 2u));
-        best_score = base_sad + base_pen;
-        best_mv    = center_mv;
+        if (((gs_sub_flag[0] | gs_sub_flag[1] | gs_sub_flag[2] | gs_sub_flag[3]) & 2u) != 0u) {
+            int hstep = qpel ? 2 : 1;
+            int2 hoffs[4] = {
+                int2( hstep, 0), int2(-hstep, 0), int2(0,  hstep), int2(0, -hstep)
+            };
+            bool need_s1 = q_valid && (gs_sub_flag[q] == 2u);
+            [loop] for (uint hi = 0u; hi < 4u; hi++) {
+                int2 cmv = m0 + hoffs[hi];
+                bool hok = need_s1 && (abs(cmv.x) <= 508) && (abs(cmv.y) <= 508);
+                uint sh = 0u;
+                if (hok) {
+                    int2 cmvq = MvQ(cmv);
+                    sh = (uint)(abs(cy0 - FetchRefQY(px0, py0, cmvq)) + abs(cy1 - FetchRefQY(px1, py1, cmvq)));
+                }
+                gs_sub_red[qb_red + hi * 16u + lane] = sh;
+            }
+            GroupMemoryBarrierWithGroupSync();
 
+            if (lane < 4u && need_s1) {
+                uint sb = qb_red + lane * 16u;
+                gs_sad_red[q * 16u + 1u + lane] =
+                    gs_sub_red[sb] + gs_sub_red[sb + 1u] + gs_sub_red[sb + 2u] + gs_sub_red[sb + 3u] +
+                    gs_sub_red[sb + 4u] + gs_sub_red[sb + 5u] + gs_sub_red[sb + 6u] + gs_sub_red[sb + 7u] +
+                    gs_sub_red[sb + 8u] + gs_sub_red[sb + 9u] + gs_sub_red[sb + 10u] + gs_sub_red[sb + 11u] +
+                    gs_sub_red[sb + 12u] + gs_sub_red[sb + 13u] + gs_sub_red[sb + 14u] + gs_sub_red[sb + 15u];
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            if (lane == 0u && need_s1) {
+                best_score = gs_sad_red[q * 16u];
+                best_mv = gs_cand_mv[8u + q];
+                [unroll] for (uint hi2 = 0u; hi2 < 4u; hi2++) {
+                    int2 ck = m0 + hoffs[hi2];
+                    if (abs(ck.x) > 508 || abs(ck.y) > 508) continue;
+                    uint l1m = (uint)(abs(ck.x - m0.x) + abs(ck.y - m0.y));
+                    uint pen = (l1m <= 2u) ? (12u + tq_qp) : (48u + tq_qp * 2u);
+                    uint score = gs_sad_red[q * 16u + 1u + hi2] + pen;
+                    if (score < best_score) {
+                        best_score = score;
+                        best_mv = ck;
+                    }
+                }
+                gs_cand_mv[8u + q] = best_mv;
+                gs_sad_red[q * 16u] = best_score;
+                gs_sub_flag[q] = (best_score > min_qpel_pen) ? 1u : 0u;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    // Stage 2: closed-loop 8-neighbor +-1 qpel lock around Stage-1 winner (single [loop]).
+    if (qpel && (gs_sub_flag[0] | gs_sub_flag[1] | gs_sub_flag[2] | gs_sub_flag[3]) != 0u) {
+        int2 center_mv = gs_cand_mv[8u + q];
+        bool active_q = q_valid && (gs_sub_flag[q] != 0u);
         static const int2 QOFF[8] = {
             int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1),
             int2(-1, -1), int2( 1, -1), int2(-1,  1), int2( 1,  1)
         };
+        uint qb2 = q * 128u;
         [loop] for (uint n = 0u; n < 8u; n++) {
             int2 qmv = center_mv + QOFF[n];
-            bool qok = q_valid && (abs(qmv.x) <= 508) && (abs(qmv.y) <= 508) &&
+            bool qok = active_q && (abs(qmv.x) <= 508) && (abs(qmv.y) <= 508) &&
                        (qmv.x != m0.x || qmv.y != m0.y);
             uint sq = 0u;
             if (qok) {
-                int2 mq = MvQ(qmv);
-                int r0 = (int)(FetchRefQ(px0, py0, mq) & 0xFFu);
-                int r1 = (int)(FetchRefQ(px1, py1, mq) & 0xFFu);
-                sq = (uint)(abs(cy0 - r0) + abs(cy1 - r1));
+                int2 qmvq = MvQ(qmv);
+                sq = (uint)(abs(cy0 - FetchRefQY(px0, py0, qmvq)) + abs(cy1 - FetchRefQY(px1, py1, qmvq)));
             }
-            gs_sad_red[gtid.x] = sq;
-            GroupMemoryBarrierWithGroupSync();
-            if (lane < 8u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 8u];
-            GroupMemoryBarrierWithGroupSync();
-            if (lane < 4u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 4u];
-            GroupMemoryBarrierWithGroupSync();
-            if (lane < 2u) gs_sad_red[gtid.x] += gs_sad_red[gtid.x + 2u];
-            GroupMemoryBarrierWithGroupSync();
+            gs_sub_red[qb2 + n * 16u + lane] = sq;
+        }
+        GroupMemoryBarrierWithGroupSync();
 
-            if (lane == 0u && qok) {
-                uint qsad = gs_sad_red[gtid.x] + gs_sad_red[gtid.x + 1u];
+        if (lane < 8u && active_q) {
+            uint sb = qb2 + lane * 16u;
+            gs_sad_red[q * 16u + 1u + lane] =
+                gs_sub_red[sb] + gs_sub_red[sb + 1u] + gs_sub_red[sb + 2u] + gs_sub_red[sb + 3u] +
+                gs_sub_red[sb + 4u] + gs_sub_red[sb + 5u] + gs_sub_red[sb + 6u] + gs_sub_red[sb + 7u] +
+                gs_sub_red[sb + 8u] + gs_sub_red[sb + 9u] + gs_sub_red[sb + 10u] + gs_sub_red[sb + 11u] +
+                gs_sub_red[sb + 12u] + gs_sub_red[sb + 13u] + gs_sub_red[sb + 14u] + gs_sub_red[sb + 15u];
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (lane == 0u && active_q) {
+            best_score = gs_sad_red[q * 16u];
+            best_mv = center_mv;
+            [unroll] for (uint n2 = 0u; n2 < 8u; n2++) {
+                int2 qmv = center_mv + QOFF[n2];
+                if (abs(qmv.x) > 508 || abs(qmv.y) > 508 || (qmv.x == m0.x && qmv.y == m0.y)) continue;
                 uint l1m = (uint)(abs(qmv.x - m0.x) + abs(qmv.y - m0.y));
                 uint pen = (l1m <= 2u) ? (8u + (tq_qp >> 1))
                          : (l1m <= 4u) ? (14u + tq_qp)
                                        : (48u + tq_qp * 2u);
-                uint score = qsad + pen;
+                uint score = gs_sad_red[q * 16u + 1u + n2] + pen;
                 if (score < best_score) {
                     best_score = score;
                     best_mv = qmv;
                 }
             }
-            GroupMemoryBarrierWithGroupSync();
+            gs_cand_mv[8u + q] = best_mv;
         }
+        GroupMemoryBarrierWithGroupSync();
     }
 
     if (lane == 0u && q_valid) {
-        g_tile_mvs[my * mv16_x + mx] = best_mv;
+        g_tile_mvs[my * mv16_x + mx] = gs_cand_mv[8u + q];
     }
 }
 
@@ -2162,14 +2280,30 @@ void CSTqClear(uint3 gtid : SV_GroupThreadID) {
 void CSTqPassBInit(uint3 gtid : SV_GroupThreadID) {
     uint m = TqMisc();
     if (!TqZcrbActive()) {
-        if (gtid.x == 0u) g_tq_scratch[m + 7u] = 2u;
+        if (gtid.x == 0u) {
+            g_tq_scratch[m + 7u] = 2u;
+            g_out_counter.Store(16u, 0u);
+            g_out_counter.Store(20u, 0u);
+            g_out_counter.Store(24u, 0u);
+            g_out_counter.Store(28u, 0u);
+            g_out_counter.Store(32u, 0u);
+            g_out_counter.Store(36u, 0u);
+        }
         return;
     }
     if (gtid.x == 0u) {
+        uint nb = ((width + 3u) >> 2) * ((height + 3u) >> 2);
+        uint tq_groups = (nb + 63u) >> 6;
         uint total_a = max(g_tq_scratch[m + 2u], g_tq_scratch[m + 3u]);
         g_tq_scratch[m + 5u] = total_a;
         g_tq_scratch[m + 6u] = g_tq_scratch[m + 0u];
         g_tq_scratch[m + 7u] = 1u;
+        g_out_counter.Store(16u, tq_groups);
+        g_out_counter.Store(20u, 1u);
+        g_out_counter.Store(24u, 1u);
+        g_out_counter.Store(28u, 1u);
+        g_out_counter.Store(32u, 1u);
+        g_out_counter.Store(36u, 1u);
     }
     GroupMemoryBarrierWithGroupSync();
     if (gtid.x < 21u) {
@@ -2408,15 +2542,21 @@ void CSIntraTCount(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uin
         GroupMemoryBarrierWithGroupSync();
 
         if (gs_any_try8 != 0u) {
-            if (try_8x8 && lane == 0u) {
+            if (is_cut && try_8x8 && lane == 0u) {
                 uint sum8_y = gs_sb_sumy[base4] + gs_sb_sumy[base4 + 1u] +
                               gs_sb_sumy[base4 + 2u] + gs_sb_sumy[base4 + 3u];
                 gs_sb_sumy[base4] = (sum8_y + 32u) >> 6; // mean8_y
             }
             GroupMemoryBarrierWithGroupSync();
 
+            uint mean8_y_u = 0u;
             if (try_8x8 && is_cut) {
-                int mean8_y = (int)gs_sb_sumy[base4];
+                mean8_y_u = gs_sb_sumy[base4];
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            if (try_8x8 && is_cut) {
+                int mean8_y = (int)mean8_y_u;
                 uint ac_lane = 0u;
                 [unroll] for (uint ja8 = 0u; ja8 < 16u; ja8++) {
                     ac_lane += (uint)abs((int)(sp[ja8] & 0xFFu) - mean8_y);
@@ -3185,6 +3325,18 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             }
         }
 
+        uint out_col[16];
+        [unroll] for (uint oi0 = 0u; oi0 < 16u; oi0++) out_col[oi0] = 0u;
+        if (do_dct8 && !is_harm8) {
+            [unroll] for (uint cc0 = 0u; cc0 < 2u; cc0++) {
+                uint col_x0 = x0_sb + lane * 2u + cc0;
+                [unroll] for (uint ly0 = 0u; ly0 < 8u; ly0++) {
+                    uint pw0 = is_inter8 ? g_pred_yuvd[(y0_sb + ly0) * width + col_x0] : 0x00808080u;
+                    out_col[cc0 * 8u + ly0] = (pw0 & 0x00FFFFFFu) | (delta_min << 24);
+                }
+            }
+        }
+
         [unroll] for (uint pl = 0u; pl < 3u; pl++) {
             if (lane == 0u) gs_it_nz8[sbid] = 0u;
             if (do_dct8) {
@@ -3241,14 +3393,12 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                 uint clear_m = ~(0xFFu << sh);
                 if (is_harm8) {
                     int L_p[8], R_p[8];
-                    if (nz_pl || true) {
-                        [unroll] for (uint iy = 0u; iy < 8u; iy++) {
-                            uint row_y = y0_sb + iy;
-                            L_p[iy] = (int)(((has_L8 ? g_cur_yuvd[row_y * width + (x0_sb - 1u)]
-                                                     : (has_R8 ? g_cur_yuvd[row_y * width + (x0_sb + 8u)] : 0x00808080u)) >> sh) & 0xFFu);
-                            R_p[iy] = (int)(((has_R8 ? g_cur_yuvd[row_y * width + (x0_sb + 8u)]
-                                                     : (has_L8 ? g_cur_yuvd[row_y * width + (x0_sb - 1u)] : 0x00808080u)) >> sh) & 0xFFu);
-                        }
+                    [unroll] for (uint iy = 0u; iy < 8u; iy++) {
+                        uint row_y = y0_sb + iy;
+                        L_p[iy] = (int)(((has_L8 ? g_cur_yuvd[row_y * width + (x0_sb - 1u)]
+                                                 : (has_R8 ? g_cur_yuvd[row_y * width + (x0_sb + 8u)] : 0x00808080u)) >> sh) & 0xFFu);
+                        R_p[iy] = (int)(((has_R8 ? g_cur_yuvd[row_y * width + (x0_sb + 8u)]
+                                                 : (has_L8 ? g_cur_yuvd[row_y * width + (x0_sb - 1u)] : 0x00808080u)) >> sh) & 0xFFu);
                     }
                     [unroll] for (uint cc = 0u; cc < 2u; cc++) {
                         uint lx = lane * 2u + cc;
@@ -3291,29 +3441,25 @@ void CSIntraT(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                         int c4 = gs_dct8[cb + 32u], c5 = gs_dct8[cb + 40u], c6 = gs_dct8[cb + 48u], c7 = gs_dct8[cb + 56u];
                         Dct8Inv1D(c0, c1, c2, c3, c4, c5, c6, c7, 2048, 12);
                         int col_v[8] = { c0, c1, c2, c3, c4, c5, c6, c7 };
-                        uint col_x = x0_sb + lx;
                         [unroll] for (uint ly = 0u; ly < 8u; ly++) {
-                            uint idx = (y0_sb + ly) * width + col_x;
-                            uint pw = (pl == 0u) ? (is_inter8 ? g_pred_yuvd[idx] : 0x00808080u) : g_cur_yuvd[idx];
+                            uint oi = cc * 8u + ly;
+                            uint pw = out_col[oi];
                             int pv = (int)((pw >> sh) & 0xFFu);
                             uint nv = (uint)clamp(pv + col_v[ly], 0, 255);
-                            uint out_w = (pw & clear_m) | (nv << sh);
-                            if (pl == 0u) out_w = (out_w & 0x00FFFFFFu) | (delta_min << 24);
-                            g_cur_yuvd[idx] = out_w;
-                        }
-                    }
-                } else if (pl == 0u) {
-                    [unroll] for (uint cc = 0u; cc < 2u; cc++) {
-                        uint col_x = x0_sb + lane * 2u + cc;
-                        [unroll] for (uint ly = 0u; ly < 8u; ly++) {
-                            uint idx = (y0_sb + ly) * width + col_x;
-                            uint pw = is_inter8 ? g_pred_yuvd[idx] : 0x00808080u;
-                            g_cur_yuvd[idx] = (pw & 0x00FFFFFFu) | (delta_min << 24);
+                            out_col[oi] = (pw & clear_m) | (nv << sh);
                         }
                     }
                 }
             }
             GroupMemoryBarrierWithGroupSync();
+        }
+        if (do_dct8 && !is_harm8) {
+            [unroll] for (uint cc1 = 0u; cc1 < 2u; cc1++) {
+                uint col_x1 = x0_sb + lane * 2u + cc1;
+                [unroll] for (uint ly1 = 0u; ly1 < 8u; ly1++) {
+                    g_cur_yuvd[(y0_sb + ly1) * width + col_x1] = out_col[cc1 * 8u + ly1];
+                }
+            }
         }
     }
 
