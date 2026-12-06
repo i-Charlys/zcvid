@@ -19,6 +19,7 @@
 #include "zcvid_entropy.h"
 #include "zcvid_rans.h"
 #include "zcvid_simd.h"
+#include "zcvid_zcv_validator.h"
 #include <assert.h>
 #include <string.h>
 
@@ -1657,6 +1658,7 @@ static inline size_t zcrudp_zcvid_encode_plane_range(const uint8_t * ZCRUDP_REST
     const bool use_neon = (!use_avx2 && zcvid_cpu_has_neon() != 0);
     (void)use_avx2;
     (void)use_neon;
+#endif
     const uint32_t max_dist = (cfg->neutral_y > (uint8_t)(255U - cfg->neutral_y))
         ? (uint32_t)cfg->neutral_y : (uint32_t)(255U - cfg->neutral_y);
     const uint32_t max_decay_shift = cfg->no_decay
@@ -1664,7 +1666,6 @@ static inline size_t zcrudp_zcvid_encode_plane_range(const uint8_t * ZCRUDP_REST
     const bool can_fast_skip = ((uint32_t)cfg->threshold >= max_decay_shift);
     const uint8_t fast_skip_thr = can_fast_skip
         ? (uint8_t)((uint32_t)cfg->threshold - max_decay_shift) : 0U;
-#endif
 
     for (size_t blk = blk_begin; blk < blk_end; blk++) {
         size_t base = blk * 10U;
@@ -1754,6 +1755,27 @@ static inline size_t zcrudp_zcvid_encode_plane_range(const uint8_t * ZCRUDP_REST
             continue;
         }
 #endif
+
+        if (cfg->jnd_boost == 0U && can_fast_skip && base + 10U <= len) {
+            bool fast_skip = true;
+            for (size_t j = 0U; j < 10U; j++) {
+                int d = (int)src[base + j] - (int)ref[base + j];
+                if (d < 0) d = -d;
+                if ((uint32_t)d > (uint32_t)fast_skip_thr) {
+                    fast_skip = false;
+                    break;
+                }
+            }
+            if (fast_skip) {
+                if (!cfg->no_decay) {
+                    for (size_t j = 0U; j < 10U; j++) {
+                        ref[base + j] = zcrudp_leaky_integrator_step(
+                            ref[base + j], 0, 0, cfg->gamma_q8, cfg->neutral_y);
+                    }
+                }
+                continue;
+            }
+        }
 
         zcrudp_trit_t trits[10] = { 0 };
         bool coded = false;
@@ -2050,6 +2072,7 @@ ZCRUDP_ZCVID_INLINE bool zcrudp_zcvid_decode_rv2(const uint8_t *payload,
             blk += skip;
             continue;
         }
+
         zcrudp_trit_t trits[10] = { 0 };
         if (tok <= 61999U) {
             uint32_t off = (uint32_t)(tok - 59440U);
@@ -2284,7 +2307,8 @@ static inline bool zcrudp_zcvid_decode_packet(const uint8_t *pkt_data,
                                                 size_t plane_len,
                                                 const zcrudp_zcvid_config_t *cfg,
                                                 zcrudp_zcvid_pkt_hdr_t *out_hdr) {
-    if (pkt_len < ZCRUDP_ZCVID_PKT_HDR_SZ) {
+    if (canvas == NULL || cfg == NULL ||
+        zcvid_zcv_validate_pkt(pkt_data, pkt_len, plane_len) != ZCVID_ZCV_OK) {
         return false;
     }
     zcrudp_zcvid_pkt_hdr_t hdr;
@@ -2420,6 +2444,22 @@ static inline bool zcrudp_zcvid_decode_packets_fused(const uint8_t * const *pkts
                                                          uint8_t * ZCRUDP_RESTRICT delta_buf,
                                                          size_t plane_len,
                                                          const zcrudp_zcvid_config_t *cfg) {
+    if (canvas == NULL || cfg == NULL) {
+        return false;
+    }
+    if (count > 0U && (pkts == NULL || lens == NULL)) {
+        return false;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        if (zcvid_zcv_validate_pkt(pkts[i], lens[i], plane_len) != ZCVID_ZCV_OK) {
+            return false;
+        }
+        uint8_t pt = (uint8_t)((pkts[i][2] >> 4) & 0x0FU);
+        if (pt == ZCRUDP_ZCVID_PKT_TILE_MV || pt == ZCRUDP_ZCVID_PKT_TILE_MV_DPCM) {
+            return false;
+        }
+    }
+
     size_t decayed_until = cfg->no_decay ? plane_len : 0U;
 
     for (size_t i = 0U; i < count; i++) {
@@ -2658,6 +2698,7 @@ static inline size_t zcrudp_zcvid_encode_plane_2x(const uint8_t * ZCRUDP_RESTRIC
 
     for (size_t blk = 0; blk < total_blocks; blk++) {
         size_t base = blk * span;
+
         zcrudp_trit_t trits[10] = { 0 };
         bool coded = false;
 
@@ -3428,7 +3469,8 @@ static inline bool zcrudp_zcvid_decode_tile_mv_pkt(const uint8_t *pkt_data,
                                                      size_t pkt_len,
                                                      int8_t *out_mvs,
                                                      size_t num_tiles) {
-    if (pkt_len < ZCRUDP_ZCVID_PKT_HDR_SZ || out_mvs == NULL) {
+    if (out_mvs == NULL ||
+        zcvid_zcv_validate_pkt(pkt_data, pkt_len, num_tiles) != ZCVID_ZCV_OK) {
         return false;
     }
     zcrudp_zcvid_pkt_hdr_t hdr;

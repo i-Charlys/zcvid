@@ -23,6 +23,7 @@
 #include "zcvid_galois_dct8.h"
 #include "zcvid_tropical_simplicial.h"
 #include "zcvid_parallel_intra_mv.h"
+#include "zcvid_rdo_j2.h"
 
 typedef struct {
     uint8_t (*pkts)[1400];
@@ -2244,6 +2245,224 @@ static void prove_parallel_intra_and_weil_mv(void) {
     printf("PROVEN (ZCRB + ZCMV 0-mismatch, RD wins, mv16 CPUdec exact, 500 fuzzed streams safe)\n");
 }
 
+static void prove_m4_validators_cert_buddy_compact(void) {
+    printf("[PROOF 23] M4 #7 fuzz (12k), #4 cert zero-false-skip, #9 buddy coalesce, #10 compact tree... ");
+    fflush(stdout);
+
+    /* 1. Problem #7: 12,000-case fuzz across PKT, ZCLH, ZCLS, ZCMV, ZCRB */
+    {
+        enum { W = 64U, H = 64U, NP = W * H };
+        uint8_t canvas[W * H];
+        uint8_t delta[W * H];
+        uint8_t prev_buf[NP];
+        uint8_t out_dec[NP];
+        memset(canvas, 0xA5, sizeof(canvas));
+        memset(delta, 0x5A, sizeof(delta));
+        memset(prev_buf, 0x33, sizeof(prev_buf));
+        memset(out_dec, 0xA5, sizeof(out_dec));
+
+        zcrudp_zcvid_config_t cfg = {
+            .width = W, .height = H, .pixfmt = ZCRUDP_ZCVID_FMT_NV12,
+            .delta_min = 2, .delta_max = 32, .threshold = 2,
+            .gamma_q8 = 254, .neutral_y = 128, .mtu_payload = 1400,
+            .entropy = ZCRUDP_ZCVID_EC_ALL
+        };
+        zcvid_lh_mt_pool_t mt_pool;
+        assert(zcvid_lh_mt_pool_init(&mt_pool, 2U, W, H));
+
+        uint64_t rng = 0x9E3779B97F4A7C15ULL;
+        uint8_t fuzz[256];
+        for (int iter = 0; iter < 12000; ++iter) {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            uint64_t r = rng * 0x2545F4914F6CDD1DULL;
+            size_t flen = (size_t)(r % 128U);
+            for (size_t i = 0U; i < flen; ++i) {
+                rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                fuzz[i] = (uint8_t)(rng & 0xFFU);
+            }
+            int kind = iter % 5;
+            if (kind == 0) {
+                if (flen >= 4U && (iter & 1)) {
+                    fuzz[0] = 0x56U; fuzz[1] = 0x54U;
+                    fuzz[2] = ZCRUDP_ZCVID_MAKE_PF(ZCRUDP_ZCVID_FMT_NV12, ZCRUDP_ZCVID_PKT_DELTA_EC);
+                }
+                if (zcvid_zcv_validate_pkt(fuzz, flen, NP) != ZCVID_ZCV_OK) {
+                    assert(!zcrudp_zcvid_decode_packet(fuzz, flen, canvas, delta, NP, &cfg, NULL));
+                }
+            } else if (kind == 1) {
+                if (flen >= 12U && (iter & 1)) {
+                    memcpy(fuzz, "ZCLH", 4);
+                    fuzz[4] = (uint8_t)W; fuzz[5] = 0U;
+                    fuzz[6] = (uint8_t)H; fuzz[7] = 0U;
+                }
+                if (zcvid_zcv_validate_zclh(fuzz, flen, W, H) != ZCVID_ZCV_OK) {
+                    assert(zcvid_lh_decode_frame(fuzz, flen, prev_buf, W, H, out_dec) != 0);
+                }
+            } else if (kind == 2) {
+                if (flen >= 12U && (iter & 1)) {
+                    memcpy(fuzz, "ZCLS", 4);
+                    fuzz[4] = (uint8_t)W; fuzz[5] = 0U;
+                    fuzz[6] = (uint8_t)H; fuzz[7] = 0U;
+                }
+                if (zcvid_zcv_validate_zcls(fuzz, flen, W, H) != ZCVID_ZCV_OK) {
+                    assert(zcvid_lh_mt_decode_frame(&mt_pool, fuzz, flen, prev_buf, W, H, out_dec) != 0);
+                }
+            } else if (kind == 3) {
+                if (flen >= 16U && (iter & 1)) {
+                    memcpy(fuzz, "ZCMV", 4);
+                    fuzz[4] = (uint8_t)W; fuzz[5] = 0U;
+                    fuzz[6] = (uint8_t)H; fuzz[7] = 0U;
+                }
+                if (zcvid_zcv_validate_zcmv(fuzz, flen, W, H) != ZCVID_ZCV_OK) {
+                    assert(zcvid_pim_decode_inter_mv(fuzz, flen, prev_buf, W, H, out_dec) != 0);
+                }
+            } else {
+                if (flen >= 12U && (iter & 1)) {
+                    memcpy(fuzz, "ZCRB", 4);
+                    fuzz[4] = (uint8_t)W; fuzz[5] = 0U;
+                    fuzz[6] = (uint8_t)H; fuzz[7] = 0U;
+                }
+                if (zcvid_zcv_validate_zcrb(fuzz, flen, W, H) != ZCVID_ZCV_OK) {
+                    assert(zcvid_pim_decode_intra_rb(fuzz, flen, W, H, out_dec) != 0);
+                }
+            }
+        }
+        zcvid_lh_mt_pool_destroy(&mt_pool);
+        for (size_t i = 0U; i < sizeof(canvas); ++i) {
+            assert(canvas[i] == 0xA5U);
+            assert(delta[i] == 0x5AU);
+        }
+        for (size_t i = 0U; i < NP; ++i) assert(out_dec[i] == 0xA5U);
+    }
+
+    /* 2. Problem #4: zero-false-skip across 18 varied frames/modes/QPs + KV MV soundness */
+    {
+        enum { W = 64U, H = 64U, NP = W * H };
+        uint8_t src[NP], src_pert[NP], pred[NP], bs0[32768], bs1[32768], rec0[NP], rec1[NP], dec1[NP];
+        const uint32_t qps[3] = { 12U, 26U, 42U };
+
+        for (int pat = 0; pat < 3; ++pat) {
+            for (uint32_t y = 0U; y < H; ++y) {
+                for (uint32_t x = 0U; x < W; ++x) {
+                    uint8_t p = (uint8_t)((x * 7U + y * 11U + (uint32_t)pat * 17U) & 255U);
+                    pred[y * W + x] = p;
+                    if (pat == 0) {
+                        src[y * W + x] = (x < 48U) ? p : (uint8_t)((p + 3U) & 255U);
+                        src_pert[y * W + x] = (x < 48U) ? (uint8_t)(p ^ 1U) : (uint8_t)((p + 4U) & 255U);
+                    } else if (pat == 1) {
+                        src[y * W + x] = (uint8_t)((p + ((x ^ y) & 7U)) & 255U);
+                        src_pert[y * W + x] = (uint8_t)((src[y * W + x] + ((x & 3U) == 0U ? 1U : 0U)) & 255U);
+                    } else {
+                        src[y * W + x] = (uint8_t)((p + 41U) & 255U);
+                        src_pert[y * W + x] = (uint8_t)((p + 45U) & 255U);
+                    }
+                }
+            }
+            for (int qi = 0; qi < 3; ++qi) {
+                for (int mi = 0; mi < 2; ++mi) {
+                    zcvid_lh_codec_t mode = (mi == 0) ? ZCVID_LH_HYBRID_RDO : ZCVID_LH_HYBRID_ESR;
+                    zcvid_lh_cert_ctx_t cctx;
+                    assert(zcvid_lh_cert_ctx_init(&cctx, W, H, qps[qi], mode));
+                    /* Frame 1 builds ref cache */
+                    size_t ref1 = zcvid_lh_encode_frame(mode, src, pred, W, H, qps[qi], true,
+                                                        bs0, sizeof(bs0), rec0, NULL);
+                    size_t f1 = zcvid_lh_encode_frame_cert(&cctx, mode, src, pred, W, H, qps[qi], true,
+                                                           bs1, sizeof(bs1), rec1, NULL);
+                    assert(ref1 > 0U && f1 == ref1 && memcmp(bs0, bs1, f1) == 0);
+                    /* Frame 2 certifies against Frame 1 */
+                    size_t n0 = zcvid_lh_encode_frame(mode, src_pert, pred, W, H, qps[qi], true,
+                                                      bs0, sizeof(bs0), rec0, NULL);
+                    size_t n1 = zcvid_lh_encode_frame_cert(&cctx, mode, src_pert, pred, W, H, qps[qi], true,
+                                                           bs1, sizeof(bs1), rec1, NULL);
+                    assert(n0 > 0U && n1 == n0);
+                    assert(memcmp(bs0, bs1, n0) == 0);
+                    assert(memcmp(rec0, rec1, NP) == 0);
+                    assert(zcvid_lh_decode_frame(bs1, n1, pred, W, H, dec1) == 0);
+                    assert(memcmp(dec1, rec1, NP) == 0);
+                    zcvid_lh_cert_ctx_destroy(&cctx);
+                }
+            }
+        }
+
+        /* Verify zcvid_pim_mv_kv_build_8x8 + zcvid_pim_mv_kv_certify_8x8 soundness */
+        zcvid_pim_workspace_t ws;
+        assert(zcvid_pim_workspace_init(&ws, W, H, 8U));
+        uint8_t cur_mv[NP], prev_mv[NP];
+        for (uint32_t y = 0U; y < H; ++y) {
+            for (uint32_t x = 0U; x < W; ++x) {
+                prev_mv[y * W + x] = (uint8_t)(40U + ((x * 9U + y * 5U) & 127U));
+                cur_mv[y * W + x]  = prev_mv[y * W + ((x + 2U < W) ? (x + 2U) : (W - 1U))];
+            }
+        }
+        zcvid_pim_mv_t cands[4] = { {0, 0}, {-8, 0}, {8, 0}, {0, -8} };
+        uint32_t best_k = 0U;
+        assert(zcvid_pim_mv_kv_build_8x8(&ws, cur_mv, prev_mv, (int)W, (int)H, 16, 16, cands, 4U, &best_k));
+
+        /* Check perturbed query around (16, 16): whenever certified, best_k equals brute-force argmin SSE! */
+        uint8_t cur_pert[NP];
+        for (int delta_v = 0; delta_v <= 6; ++delta_v) {
+            memcpy(cur_pert, cur_mv, NP);
+            for (int yy = 16; yy < 24; ++yy) {
+                for (int xx = 16; xx < 24; ++xx) {
+                    int v = (int)cur_pert[yy * (int)W + xx] + ((xx & 1) ? delta_v : -delta_v);
+                    cur_pert[yy * (int)W + xx] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                }
+            }
+            uint8_t decs[16];
+            double dk0[4] = {0, 0, 0, 0};
+            zc_kv_cert_result_t cres;
+            bool cert = zcvid_pim_mv_kv_certify_8x8(&ws, cur_pert, (int)W, 16, 16, dk0, dk0, decs, &cres);
+            uint32_t bf_best = 0U, bf_sse = 0xFFFFFFFFU;
+            for (uint32_t k = 0U; k < 4U; ++k) {
+                uint32_t s = zcvid_pim_sse_rect_qpel(cur_pert, prev_mv, (int)W, (int)H,
+                                                     16, 16, 8, 8, cands[k].x, cands[k].y);
+                if (s < bf_sse) { bf_sse = s; bf_best = k; }
+            }
+            if (cert) {
+                assert(best_k == bf_best);
+                assert(decs[best_k] == ZC_KV_DECISION_CERT_INSIDE ||
+                       decs[best_k] == ZC_KV_DECISION_SKIP_GLOBAL);
+            }
+        }
+
+        /* 3. Problem #9: ZcBuddyAlloc coalescing across normal & overflow paths */
+        uint8_t bs_tiny[16];
+        assert(zcvid_pim_encode_inter_mv_ws(ZCVID_PIM_MV_WEIL16, cur_mv, prev_mv, W, H, 24U,
+                                            bs_tiny, sizeof(bs_tiny), NULL, NULL, NULL, &ws) == 0U);
+        assert(ws.buddy_coalesced_ok);
+        assert(zc_buddy_verify_fully_coalesced(&ws.buddy));
+        zcvid_pim_workspace_destroy(&ws);
+    }
+
+    /* 4. Problem #10: ZcCompactTree quadtree (21 nodes) & CTU forest (<= 2047 nodes) */
+    {
+        ZcCompactTree qt21;
+        assert(zcvid_compact_build_full_quadtree21(&qt21));
+        assert(zc_compact_verify_invariants(&qt21));
+        assert(qt21.num_nodes == 21U);
+        assert(zc_compact_degree(&qt21, 1U) == 4U);
+        assert(zc_compact_child(&qt21, 1U, 2U) == 4U);
+        assert(zc_compact_parent(&qt21, 4U) == 1U);
+
+        ZcCompactTree tile_qt;
+        const uint8_t split_q[4] = { 1U, 0U, 1U, 0U };
+        assert(zcvid_compact_build_tile_quadtree(&tile_qt, split_q));
+        assert(zc_compact_verify_invariants(&tile_qt));
+        assert(tile_qt.num_nodes == 13U); /* 1 root + 4 quadrants + 8 sub-leaves */
+
+        /* 120 CTU roots * 16 children + 1 super-root = 1921 <= 2047 nodes */
+        ZcCompactTree ctu;
+        uint8_t splits[480];
+        for (uint32_t i = 0U; i < 480U; ++i) splits[i] = (uint8_t)((i % 5U) == 0U);
+        assert(zcvid_compact_build_ctu_forest(&ctu, 120U, NULL, splits));
+        assert(zc_compact_verify_invariants(&ctu));
+        assert(ctu.num_nodes <= 2047U && ctu.num_nodes > 120U);
+        assert(zc_compact_degree(&ctu, 1U) == 120U);
+    }
+
+    printf("PROVEN (12k fuzz clean, 0 false skips, buddy 100%% coalesced, compact trees <= 2047 verified)\n");
+}
+
 int main(void) {
     printf("=== zcrudp Zcvid Formal & Exhaustive Proof Suite ===\n\n");
     prove_quant_strict_descent();
@@ -2269,6 +2488,7 @@ int main(void) {
     prove_galois_2d_116mul_and_duality();
     prove_tropical_simplicial_speculative();
     prove_parallel_intra_and_weil_mv();
+    prove_m4_validators_cert_buddy_compact();
     printf("\n=== ALL PROOFS VERIFIED ===\n");
     return 0;
 }

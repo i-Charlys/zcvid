@@ -8,12 +8,22 @@ string(COMPARE EQUAL "${CMAKE_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" _zcvid_
 option(ZCVID_BUILD_TESTS "Build zcvid CTest suite" ${_zcvid_is_top_level})
 option(ZCVID_BUILD_BENCH "Build zcvid latent hybrid benchmark" ${_zcvid_is_top_level})
 
+include(GNUInstallDirs)
+
 add_library(zcvid INTERFACE)
 add_library(zcvid::zcvid ALIAS zcvid)
 target_include_directories(zcvid INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
+
+install(TARGETS zcvid EXPORT zcvidTargets)
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+        FILES_MATCHING PATTERN "*.h")
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/shaders/
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/zcvid/shaders
+        FILES_MATCHING PATTERN "*.hlsl" PATTERN "*.wgsl" PATTERN "*.cu")
 
 set(ZCVID_SIMD "AUTO" CACHE STRING "AUTO|PORTABLE|AVX2|NEON|SCALAR")
 set_property(CACHE ZCVID_SIMD PROPERTY STRINGS AUTO PORTABLE AVX2 NEON SCALAR)
@@ -85,6 +95,13 @@ if(ZCVID_BUILD_TESTS)
     zcvid_configure_target(${t})
     add_test(NAME ${t} COMMAND ${t})
   endforeach()
+  if(WIN32)
+    add_executable(test_zcvid_shaders tests/test_zcvid_shaders.c)
+    zcvid_configure_target(test_zcvid_shaders)
+    target_link_libraries(test_zcvid_shaders PRIVATE d3d11 d3dcompiler)
+    target_compile_definitions(test_zcvid_shaders PRIVATE ZCVID_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME test_zcvid_shaders COMMAND test_zcvid_shaders)
+  endif()
 endif()
 
 if(ZCVID_BUILD_BENCH)

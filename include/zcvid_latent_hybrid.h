@@ -42,6 +42,8 @@
 
 #include "zcvid_entropy.h"
 #include "zcvid_gpu_cpu_dec.h"
+#include "zcvid_zcv_validator.h"
+#include "zcmath_vendor/zcvid_kv_cert.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -2221,6 +2223,38 @@ static uint32_t zcvid_lh_mode_rate_q8(const zcvid_lh_model_t *m, zcvid_lh_codec_
     return c;
 }
 
+static inline uint32_t zcvid_lh_min_nonskip_mode_q8(const zcvid_lh_model_t *m,
+                                                    zcvid_lh_codec_t codec,
+                                                    uint32_t skip_ctx) {
+    static const zcvid_lh_blk_mode_t k_modes[6] = {
+        ZCVID_LH_BLK_TQ4,
+        ZCVID_LH_BLK_LRF1,
+        ZCVID_LH_BLK_LRF2,
+        ZCVID_LH_BLK_CASCADE,
+        ZCVID_LH_BLK_SPEC_LRF,
+        ZCVID_LH_BLK_POLY_ESR
+    };
+    if (codec == ZCVID_LH_TQ4) return zcvid_lh_mode_rate_q8(m, codec, skip_ctx, ZCVID_LH_BLK_TQ4);
+    if (codec == ZCVID_LH_LRF1) return zcvid_lh_mode_rate_q8(m, codec, skip_ctx, ZCVID_LH_BLK_LRF1);
+    if (codec == ZCVID_LH_LRF2) {
+        uint32_t r1 = zcvid_lh_mode_rate_q8(m, codec, skip_ctx, ZCVID_LH_BLK_LRF1);
+        uint32_t r2 = zcvid_lh_mode_rate_q8(m, codec, skip_ctx, ZCVID_LH_BLK_LRF2);
+        return (r1 < r2) ? r1 : r2;
+    }
+    uint32_t min_q8 = UINT32_MAX;
+    for (int i = 0; i < 6; ++i) {
+        zcvid_lh_blk_mode_t bm = k_modes[i];
+        if (codec == ZCVID_LH_HYBRID_RDO && bm > ZCVID_LH_BLK_LRF2) continue;
+        if (codec == ZCVID_LH_HYBRID_CASCADE && bm > ZCVID_LH_BLK_CASCADE) continue;
+        if (codec == ZCVID_LH_HYBRID_FULL && bm == ZCVID_LH_BLK_POLY_ESR) continue;
+        if (codec == ZCVID_LH_HYBRID_FAST && (bm == ZCVID_LH_BLK_LRF2 || bm == ZCVID_LH_BLK_POLY_ESR)) continue;
+        if (codec == ZCVID_LH_HYBRID_ESR && (bm == ZCVID_LH_BLK_LRF2 || bm == ZCVID_LH_BLK_SPEC_LRF)) continue;
+        uint32_t rq8 = zcvid_lh_mode_rate_q8(m, codec, skip_ctx, bm);
+        if (rq8 < min_q8) min_q8 = rq8;
+    }
+    return min_q8;
+}
+
 static void zcvid_lh_encode_mode(zcrudp_rc_enc_t *rc, zcvid_lh_model_t *m, zcvid_lh_codec_t codec,
                                  uint32_t skip_ctx, zcvid_lh_blk_mode_t blk_mode) {
     if (blk_mode == ZCVID_LH_BLK_SKIP) {
@@ -2928,6 +2962,29 @@ static size_t zcvid_lh_encode_frame(zcvid_lh_codec_t codec, const uint8_t *src, 
             uint32_t bx = sbx * 8U, by = sby * 8U;
             uint32_t skip_ctx = (uint32_t)left_nz + ((uint32_t)up_row[sbx] << 1);
 
+            /* Candidate 0: SKIP + exact min_nonskip_mode_q8 RDO early-out */
+            uint32_t skip_sse = zcvid_lh_sb_sse_clamp(src, pred, w, bx, by, NULL, NULL);
+            double skip_j = (double)skip_sse + lambda * ((double)zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_SKIP) / 256.0);
+            uint32_t min_nonskip_mode_q8 = zcvid_lh_min_nonskip_mode_q8(&m, codec, skip_ctx);
+            double min_nonskip_j = lambda * ((double)min_nonskip_mode_q8 / 256.0);
+            if (skip_sse == 0U || skip_j <= min_nonskip_j) {
+                zcvid_lh_encode_mode(&rc, &m, codec, skip_ctx, ZCVID_LH_BLK_SKIP);
+                if (out_stats) out_stats->count[(unsigned)ZCVID_LH_BLK_SKIP]++;
+                if (out_rec) {
+                    for (uint32_t y = 0U; y < 8U; ++y) {
+                        memcpy(out_rec + (size_t)(by + y) * w + bx,
+                               pred + (size_t)(by + y) * w + bx, 8U);
+                    }
+                }
+                left_nz = 0U;
+                up_row[sbx] = 0U;
+                if (rc.overflow) {
+                    free(up_row);
+                    return 0U;
+                }
+                continue;
+            }
+
             int32_t res[64];
             for (uint32_t y = 0U; y < 8U; ++y) {
                 for (uint32_t x = 0U; x < 8U; ++x) {
@@ -2935,10 +2992,6 @@ static size_t zcvid_lh_encode_frame(zcvid_lh_codec_t codec, const uint8_t *src, 
                     res[y * 8U + x] = (int32_t)src[idx] - (int32_t)pred[idx];
                 }
             }
-
-            /* Candidate 0: SKIP */
-            uint32_t skip_sse = zcvid_lh_sb_sse_clamp(src, pred, w, bx, by, NULL, NULL);
-            double skip_j = (double)skip_sse + lambda * ((double)zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_SKIP) / 256.0);
 
             zcvid_lh_blk_mode_t best_mode = ZCVID_LH_BLK_SKIP;
             double best_j = skip_j;
@@ -3177,15 +3230,10 @@ static size_t zcvid_lh_encode_frame(zcvid_lh_codec_t codec, const uint8_t *src, 
 
 static int zcvid_lh_decode_frame(const uint8_t *bs, size_t len, const uint8_t *pred,
                                  uint32_t w, uint32_t h, uint8_t *out_dec) {
-    if (!bs || !pred || !out_dec || len < 13U ||
-        w == 0U || h == 0U || (w & 7U) != 0U || (h & 7U) != 0U) return -1;
-    if (memcmp(bs, "ZCLH", 4) != 0) return -1;
-    uint32_t bw_hdr = (uint32_t)bs[4] | ((uint32_t)bs[5] << 8);
-    uint32_t bh_hdr = (uint32_t)bs[6] | ((uint32_t)bs[7] << 8);
-    if (bw_hdr != w || bh_hdr != h) return -1;
+    if (!pred || !out_dec || w == 0U || h == 0U) return -1;
+    if (zcvid_zcv_validate_zclh(bs, len, w, h) != ZCVID_ZCV_OK) return -1;
     zcvid_lh_codec_t codec = (zcvid_lh_codec_t)bs[8];
     uint32_t qp = (uint32_t)bs[9];
-    if ((unsigned)codec >= ZCVID_LH_CODEC_COUNT || qp > 51U) return -1;
 
     const uint32_t sbw = w >> 3;
     const uint32_t sbh = h >> 3;
@@ -3566,22 +3614,13 @@ static inline size_t zcvid_lh_mt_encode_frame(zcvid_lh_mt_pool_t *p, zcvid_lh_co
 static inline int zcvid_lh_mt_decode_frame(zcvid_lh_mt_pool_t *p, const uint8_t *bs, size_t len,
                                     const uint8_t *pred, uint32_t w, uint32_t h,
                                     uint8_t *out_dec) {
-    if (!p || p->num_threads == 0U || !bs || !pred || !out_dec || len < 16U ||
-        w == 0U || h == 0U || (w & 7U) != 0U || (h & 7U) != 0U) return -1;
-    if (memcmp(bs, "ZCLS", 4) != 0) return -1;
-    uint32_t bw_hdr = (uint32_t)bs[4] | ((uint32_t)bs[5] << 8);
-    uint32_t bh_hdr = (uint32_t)bs[6] | ((uint32_t)bs[7] << 8);
-    if (bw_hdr != w || bh_hdr != h) return -1;
+    if (!p || p->num_threads == 0U || !pred || !out_dec || w == 0U || h == 0U) return -1;
+    if (zcvid_zcv_validate_zcls(bs, len, w, h) != ZCVID_ZCV_OK) return -1;
     zcvid_lh_codec_t codec = (zcvid_lh_codec_t)bs[8];
     uint32_t qp = (uint32_t)bs[9];
     uint32_t nslices = (uint32_t)bs[11];
-    const uint32_t sbh = h >> 3;
-    if ((unsigned)codec >= ZCVID_LH_CODEC_COUNT || qp > 51U ||
-        nslices < 1U || nslices > ZCVID_LH_MT_MAX_THREADS || nslices > sbh) return -1;
 
     const size_t hdr_sz = 12U + (size_t)nslices * 4U;
-    if (len < hdr_sz) return -1;
-
     size_t pos = hdr_sz;
     for (uint32_t s = 0U; s < nslices; ++s) {
         size_t toff = 12U + (size_t)s * 4U;
@@ -3589,12 +3628,10 @@ static inline int zcvid_lh_mt_decode_frame(zcvid_lh_mt_pool_t *p, const uint8_t 
                       | ((uint32_t)bs[toff + 1U] << 8)
                       | ((uint32_t)bs[toff + 2U] << 16)
                       | ((uint32_t)bs[toff + 3U] << 24);
-        if (slen == 0U || (size_t)slen > len - pos) return -1;
         p->dec_slice_ptr[s] = bs + pos;
         p->dec_slice_len[s] = (size_t)slen;
         pos += (size_t)slen;
     }
-    if (pos != len) return -1;
     if (!zcvid_lh_mt_ensure_scratch(p, w, h, false)) return -1;
 
     p->codec = codec;
@@ -3613,6 +3650,827 @@ static inline int zcvid_lh_mt_decode_frame(zcvid_lh_mt_pool_t *p, const uint8_t 
         if (p->workers[t].dec_rc != 0) return -1;
     }
     return 0;
+}
+
+/* =========================================================================
+ * Problem #4: Temporal / Sequence zc_kv_cache_t Block Early-Skip Certificate
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t         width;
+    uint32_t         height;
+    uint32_t         qp;
+    zcvid_lh_codec_t codec;
+    uint32_t         sbw;
+    uint32_t         sbh;
+    uint32_t         mbw;
+    uint32_t         mbh;
+    uint32_t         num_mbs;
+    uint32_t         total_8x8;
+    bool             has_ref;
+    double           skip_threshold;
+    uint32_t         init_margin_q8;
+    uint8_t         *prev_src;
+    uint8_t         *prev_pred;
+    uint8_t         *prev_active;
+    double          *keys_buf;
+    uint32_t        *block_starts;
+    uint8_t         *meta_arena;
+    uint8_t         *vec_arena;
+    double          *dk_inf;
+    uint8_t         *decisions;
+    double          *scratch_cb;
+    double          *scratch_eb;
+    uint8_t         *up_row;
+    zc_kv_cache_t    cache;
+    uint64_t         cert_mb_skips;
+    uint64_t         cert_8x8_skips;
+    uint64_t         cert_mb_recompute;
+    uint64_t         total_frames;
+} zcvid_lh_cert_ctx_t;
+
+static inline void zcvid_lh_cert_ctx_destroy(zcvid_lh_cert_ctx_t *ctx) {
+    if (!ctx) return;
+    free(ctx->prev_src);
+    free(ctx->prev_pred);
+    free(ctx->prev_active);
+    free(ctx->keys_buf);
+    free(ctx->block_starts);
+    free(ctx->meta_arena);
+    free(ctx->vec_arena);
+    free(ctx->dk_inf);
+    free(ctx->decisions);
+    free(ctx->scratch_cb);
+    free(ctx->scratch_eb);
+    free(ctx->up_row);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+static inline void zcvid_lh_cert_ctx_reset(zcvid_lh_cert_ctx_t *ctx) {
+    if (!ctx) return;
+    ctx->has_ref = false;
+}
+
+static inline bool zcvid_lh_cert_ctx_init(zcvid_lh_cert_ctx_t *ctx,
+                                          uint32_t w, uint32_t h,
+                                          uint32_t qp, zcvid_lh_codec_t codec) {
+    if (!ctx || w == 0U || h == 0U || (w & 7U) != 0U || (h & 7U) != 0U ||
+        qp > 51U || (unsigned)codec >= ZCVID_LH_CODEC_COUNT) {
+        return false;
+    }
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->width = w;
+    ctx->height = h;
+    ctx->qp = qp;
+    ctx->codec = codec;
+    ctx->sbw = w >> 3;
+    ctx->sbh = h >> 3;
+    ctx->mbw = (ctx->sbw + 1U) >> 1;
+    ctx->mbh = (ctx->sbh + 1U) >> 1;
+    ctx->num_mbs = ctx->mbw * ctx->mbh;
+    ctx->total_8x8 = ctx->sbw * ctx->sbh;
+
+    const size_t npix = (size_t)w * (size_t)h;
+    const uint32_t nblk = ctx->num_mbs + 1U;
+    const uint32_t ntok = ctx->total_8x8 + 1U;
+    const size_t meta_sz = zc_kv_required_meta_bytes(nblk);
+    const size_t vec_sz  = zc_kv_required_vec_bytes(nblk, 16U);
+
+    ctx->prev_src     = (uint8_t *)malloc(npix);
+    ctx->prev_pred    = (uint8_t *)malloc(npix);
+    ctx->prev_active  = (uint8_t *)malloc(ctx->num_mbs);
+    ctx->keys_buf     = (double *)calloc((size_t)ntok * 16U, sizeof(double));
+    ctx->block_starts = (uint32_t *)malloc((size_t)(nblk + 1U) * sizeof(uint32_t));
+    ctx->meta_arena   = (uint8_t *)malloc(meta_sz);
+    ctx->vec_arena    = (uint8_t *)malloc(vec_sz);
+    ctx->dk_inf       = (double *)calloc(nblk, sizeof(double));
+    ctx->decisions    = (uint8_t *)calloc(nblk, 1U);
+    ctx->scratch_cb   = (double *)malloc((size_t)nblk * sizeof(double));
+    ctx->scratch_eb   = (double *)malloc((size_t)nblk * sizeof(double));
+    ctx->up_row       = (uint8_t *)malloc(ctx->sbw);
+
+    if (!ctx->prev_src || !ctx->prev_pred || !ctx->prev_active || !ctx->keys_buf ||
+        !ctx->block_starts || !ctx->meta_arena || !ctx->vec_arena || !ctx->dk_inf ||
+        !ctx->decisions || !ctx->scratch_cb || !ctx->scratch_eb || !ctx->up_row) {
+        zcvid_lh_cert_ctx_destroy(ctx);
+        return false;
+    }
+    return true;
+}
+
+static inline bool zcvid_lh_cert_ctx_build_ref(zcvid_lh_cert_ctx_t *ctx,
+                                               const uint8_t *src,
+                                               const uint8_t *pred) {
+    if (!ctx || !src || !pred) return false;
+    const uint32_t w = ctx->width;
+    const uint32_t h = ctx->height;
+    const size_t npix = (size_t)w * (size_t)h;
+    memcpy(ctx->prev_src, src, npix);
+    memcpy(ctx->prev_pred, pred, npix);
+
+    const double lambda = 0.85 * pow(2.0, ((double)ctx->qp - 12.0) / 3.0);
+    zcvid_lh_model_t m_init;
+    zcvid_lh_model_init(&m_init);
+    uint32_t skip0_q8 = zcvid_lh_cost_q8(&m_init.skip[0], 0U);
+    uint32_t min_ns_q8 = (ctx->codec == ZCVID_LH_HYBRID_FAST || ctx->codec == ZCVID_LH_HYBRID_ESR)
+        ? (zcvid_lh_cost_q8(&m_init.skip[0], 1U) + 512U)
+        : zcvid_lh_min_nonskip_mode_q8(&m_init, ctx->codec, 0U);
+    ctx->init_margin_q8 = (min_ns_q8 > skip0_q8) ? (min_ns_q8 - skip0_q8) : 0U;
+    ctx->skip_threshold = floor(lambda * ((double)ctx->init_margin_q8 / 256.0));
+    const double wall_norm = (ctx->skip_threshold > 0.0) ? sqrt(ctx->skip_threshold) : 0.0;
+
+    const uint32_t nblk = ctx->num_mbs + 1U;
+    const uint32_t ntok = ctx->total_8x8 + 1U;
+    memset(ctx->keys_buf, 0, (size_t)ntok * 16U * sizeof(double));
+
+    uint32_t tok = 0U;
+    uint32_t mb = 0U;
+    for (uint32_t mby = 0U; mby < ctx->mbh; ++mby) {
+        for (uint32_t mbx = 0U; mbx < ctx->mbw; ++mbx, ++mb) {
+            ctx->block_starts[mb] = tok;
+            uint32_t sby0 = mby * 2U;
+            uint32_t sbx0 = mbx * 2U;
+            uint32_t tok_start = tok;
+            bool any_active = (wall_norm <= 0.0);
+            for (uint32_t dy = 0U; dy < 2U && sby0 + dy < ctx->sbh; ++dy) {
+                for (uint32_t dx = 0U; dx < 2U && sbx0 + dx < ctx->sbw; ++dx) {
+                    uint32_t bx = (sbx0 + dx) * 8U;
+                    uint32_t by = (sby0 + dy) * 8U;
+                    uint32_t sse = 0U;
+                    for (uint32_t y = 0U; y < 8U; ++y) {
+                        size_t off = (size_t)(by + y) * w + bx;
+                        for (uint32_t x = 0U; x < 8U; ++x) {
+                            int32_t d = (int32_t)src[off + x] - (int32_t)pred[off + x];
+                            sse += (uint32_t)(d * d);
+                        }
+                    }
+                    double nrm = sqrt((double)sse);
+                    if (nrm >= wall_norm) {
+                        any_active = true;
+                    }
+                    ctx->keys_buf[(size_t)tok * 16U] = nrm * 4.0;
+                    tok++;
+                }
+            }
+            ctx->prev_active[mb] = any_active ? 1U : 0U;
+            if (any_active) {
+                for (uint32_t t = tok_start; t < tok; ++t) {
+                    ctx->keys_buf[(size_t)t * 16U] = 0.0;
+                }
+            }
+        }
+    }
+    ctx->block_starts[ctx->num_mbs] = tok;
+    ctx->keys_buf[(size_t)tok * 16U] = wall_norm * 4.0;
+    tok++;
+    ctx->block_starts[nblk] = tok;
+
+    double q_base[16];
+    memset(q_base, 0, sizeof(q_base));
+    q_base[0] = 1.0;
+
+    ctx->has_ref = zc_kv_cache_build(
+        &ctx->cache,
+        ctx->meta_arena, zc_kv_required_meta_bytes(nblk),
+        ctx->vec_arena, zc_kv_required_vec_bytes(nblk, 16U),
+        ctx->keys_buf, q_base, tok, 16U, 1U, nblk, ctx->block_starts, NULL,
+        zcvid_cpu_has_avx2() != 0, NULL, NULL);
+    return ctx->has_ref;
+}
+
+/*
+ * Certified temporal frame encoder using zc_kv_cache_t + zc_kv_certify_perturbation.
+ * Macroblocks classified as ZC_KV_DECISION_SKIP_OUTSIDE (or SKIP_GLOBAL) with
+ * skip_ctx == 0 and valid live RDO margin bypass 64-pixel RDO directly with 0
+ * false skip positives and 100% bit-exact parity with zcvid_lh_encode_frame.
+ */
+static inline size_t zcvid_lh_encode_frame_cert(zcvid_lh_cert_ctx_t *ctx,
+                                                zcvid_lh_codec_t codec,
+                                                const uint8_t *src, const uint8_t *pred,
+                                                uint32_t w, uint32_t h, uint32_t qp,
+                                                bool is_inter,
+                                                uint8_t *out_bs, size_t out_cap,
+                                                uint8_t *out_rec,
+                                                zcvid_lh_stats_t *out_stats) {
+    if (!ctx || !src || !pred || !out_bs || out_cap < 16U ||
+        w != ctx->width || h != ctx->height || qp != ctx->qp || codec != ctx->codec) {
+        return zcvid_lh_encode_frame(codec, src, pred, w, h, qp, is_inter, out_bs, out_cap, out_rec, out_stats);
+    }
+
+    ctx->total_frames++;
+    if (!ctx->has_ref) {
+        size_t len = zcvid_lh_encode_frame(codec, src, pred, w, h, qp, is_inter, out_bs, out_cap, out_rec, out_stats);
+        if (len > 0U) {
+            (void)zcvid_lh_cert_ctx_build_ref(ctx, src, pred);
+        }
+        return len;
+    }
+
+    /* Compute per-macroblock max residual perturbation ||dr||_2 = ||(src-pred) - (prev_src-prev_pred)||_2 */
+    uint32_t mb = 0U;
+    for (uint32_t mby = 0U; mby < ctx->mbh; ++mby) {
+        for (uint32_t mbx = 0U; mbx < ctx->mbw; ++mbx, ++mb) {
+            if (ctx->prev_active[mb]) {
+                ctx->dk_inf[mb] = 0.0;
+                continue;
+            }
+            uint32_t sby0 = mby * 2U;
+            uint32_t sbx0 = mbx * 2U;
+            uint32_t max_dr_sq = 0U;
+            for (uint32_t dy = 0U; dy < 2U && sby0 + dy < ctx->sbh; ++dy) {
+                for (uint32_t dx = 0U; dx < 2U && sbx0 + dx < ctx->sbw; ++dx) {
+                    uint32_t bx = (sbx0 + dx) * 8U;
+                    uint32_t by = (sby0 + dy) * 8U;
+                    uint32_t dr_sq = 0U;
+                    for (uint32_t y = 0U; y < 8U; ++y) {
+                        size_t off = (size_t)(by + y) * w + bx;
+                        for (uint32_t x = 0U; x < 8U; ++x) {
+                            int32_t r_cur = (int32_t)src[off + x] - (int32_t)pred[off + x];
+                            int32_t r_prv = (int32_t)ctx->prev_src[off + x] - (int32_t)ctx->prev_pred[off + x];
+                            int32_t dr = r_cur - r_prv;
+                            dr_sq += (uint32_t)(dr * dr);
+                        }
+                    }
+                    if (dr_sq > max_dr_sq) max_dr_sq = dr_sq;
+                }
+            }
+            ctx->dk_inf[mb] = 4.0 * sqrt((double)max_dr_sq);
+        }
+    }
+    ctx->dk_inf[ctx->num_mbs] = 0.0;
+
+    double q_base[16];
+    memset(q_base, 0, sizeof(q_base));
+    q_base[0] = 1.0;
+
+    (void)zc_kv_certify_perturbation(
+        &ctx->cache, q_base, ctx->dk_inf, NULL, 0.0, 0.0,
+        zcvid_cpu_has_avx2() != 0, ctx->decisions, ctx->scratch_cb, ctx->scratch_eb);
+
+    uint64_t frame_mb_skips = 0ULL;
+    for (uint32_t i = 0U; i < ctx->num_mbs; ++i) {
+        bool is_skip_out = (!ctx->prev_active[i]) &&
+            (ctx->decisions[i] == (uint8_t)ZC_KV_DECISION_SKIP_OUTSIDE ||
+             ctx->decisions[i] == (uint8_t)ZC_KV_DECISION_SKIP_GLOBAL);
+        if (is_skip_out) {
+            frame_mb_skips++;
+        } else {
+            ctx->cert_mb_recompute++;
+        }
+    }
+    ctx->cert_mb_skips += frame_mb_skips;
+
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    out_bs[0] = 'Z'; out_bs[1] = 'C'; out_bs[2] = 'L'; out_bs[3] = 'H';
+    out_bs[4] = (uint8_t)(w & 0xFFU); out_bs[5] = (uint8_t)(w >> 8);
+    out_bs[6] = (uint8_t)(h & 0xFFU); out_bs[7] = (uint8_t)(h >> 8);
+    out_bs[8] = (uint8_t)codec;
+    out_bs[9] = (uint8_t)qp;
+    out_bs[10] = is_inter ? 1U : 0U;
+    out_bs[11] = 0U;
+
+    const double lambda = 0.85 * pow(2.0, ((double)qp - 12.0) / 3.0);
+    const uint64_t lambda_q8 = (uint64_t)llround(lambda * 256.0);
+    zcvid_lh_step_lut_t step_lut;
+    zcvid_lh_step_lut_init(&step_lut, qp);
+
+    memset(ctx->up_row, 0, ctx->sbw);
+    zcrudp_rc_enc_t rc;
+    zcrudp_rc_enc_init(&rc, out_bs + 12U, out_cap - 12U);
+    zcvid_lh_model_t m;
+    zcvid_lh_model_init(&m);
+
+    const bool is_fast = (codec == ZCVID_LH_HYBRID_FAST || codec == ZCVID_LH_HYBRID_ESR);
+    const bool use_esr = (codec == ZCVID_LH_HYBRID_ESR);
+
+    for (uint32_t sby = 0U; sby < ctx->sbh; ++sby) {
+        uint8_t left_nz = 0U;
+        for (uint32_t sbx = 0U; sbx < ctx->sbw; ++sbx) {
+            uint32_t bx = sbx * 8U, by = sby * 8U;
+            uint32_t skip_ctx = (uint32_t)left_nz + ((uint32_t)ctx->up_row[sbx] << 1);
+            uint32_t mb_idx = (sby >> 1) * ctx->mbw + (sbx >> 1);
+            bool cert_mb_ok = (!ctx->prev_active[mb_idx]) &&
+                (ctx->decisions[mb_idx] == (uint8_t)ZC_KV_DECISION_SKIP_OUTSIDE ||
+                 ctx->decisions[mb_idx] == (uint8_t)ZC_KV_DECISION_SKIP_GLOBAL);
+
+            if (cert_mb_ok && skip_ctx == 0U && m.skip[0].p0 >= 26000U) {
+                uint32_t skip0_q8 = zcvid_lh_cost_q8(&m.skip[0], 0U);
+                uint32_t live_ns_q8 = is_fast
+                    ? (zcvid_lh_cost_q8(&m.skip[0], 1U) + 512U)
+                    : zcvid_lh_min_nonskip_mode_q8(&m, codec, 0U);
+                uint32_t live_margin_q8 = (live_ns_q8 > skip0_q8) ? (live_ns_q8 - skip0_q8) : 0U;
+                if (live_margin_q8 >= ctx->init_margin_q8) {
+                    zcrudp_rc_enc_bit(&rc, &m.skip[0], 0U);
+                    if (out_stats) out_stats->count[(unsigned)ZCVID_LH_BLK_SKIP]++;
+                    if (out_rec) zcvid_lh_store_sb_clamp_u8(pred, w, bx, by, NULL, out_rec);
+                    left_nz = 0U;
+                    ctx->up_row[sbx] = 0U;
+                    ctx->cert_8x8_skips++;
+                    if (rc.overflow) return 0U;
+                    continue;
+                }
+            }
+
+            if (is_fast) {
+                int32_t src_i32[64], pred_i32[64], res[64];
+                uint32_t skip_sse = zcvid_lh_load_sb_fast(src, pred, w, bx, by, src_i32, pred_i32, res);
+                uint64_t skip_0_q8 = (uint64_t)zcvid_lh_cost_q8(&m.skip[skip_ctx], 0U);
+                uint64_t skip_1_q8 = (uint64_t)zcvid_lh_cost_q8(&m.skip[skip_ctx], 1U);
+                uint64_t skip_j = ((uint64_t)skip_sse << 16) + lambda_q8 * skip_0_q8;
+                if (skip_sse == 0U || skip_j <= lambda_q8 * (skip_1_q8 + 512ULL)) {
+                    zcrudp_rc_enc_bit(&rc, &m.skip[skip_ctx], 0U);
+                    if (out_stats) out_stats->count[(unsigned)ZCVID_LH_BLK_SKIP]++;
+                    if (out_rec) zcvid_lh_store_sb_clamp_u8(pred, w, bx, by, NULL, out_rec);
+                    left_nz = 0U;
+                    ctx->up_row[sbx] = 0U;
+                    if (rc.overflow) return 0U;
+                    continue;
+                }
+
+                zcvid_lh_blk_mode_t best_mode = ZCVID_LH_BLK_SKIP;
+                uint64_t best_j = skip_j;
+                zcvid_lh_lrf_t spec_lrf;
+                int32_t spec_delta[64];
+                spec_lrf.level = 0;
+                uint32_t spec_sse = 0xFFFFFFFFU;
+                zcvid_lh_esr_t esr;
+                int32_t esr_delta[64];
+                uint32_t esr_sse = 0xFFFFFFFFU;
+                uint32_t esr_rate_q8 = 0xFFFFFFFFU;
+                bool skip_rest = false;
+
+                int32_t wmat[64];
+                zcvid_lh_dct8_fwd(res, wmat);
+                if (use_esr) {
+                    if (zcvid_lh_esr_quant_and_prune(wmat, &step_lut, &m, lambda_q8, is_inter, &esr)) {
+                        zcvid_lh_esr_recon(&esr, &step_lut, esr_delta);
+                        esr_sse = zcvid_lh_sb_sse_clamp_i32(src_i32, pred_i32, esr_delta);
+                        esr_rate_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_POLY_ESR)
+                                    + zcvid_lh_esr_rate_q8(&m, &esr);
+                        uint64_t je = ((uint64_t)esr_sse << 16) + lambda_q8 * (uint64_t)esr_rate_q8;
+                        if (je < best_j) {
+                            best_j = je;
+                            best_mode = ZCVID_LH_BLK_POLY_ESR;
+                            if (esr_sse == 0U && esr_rate_q8 <= (20U << 8)) {
+                                skip_rest = true;
+                            } else if (esr.poly_only && esr_sse <= (skip_sse >> 4) &&
+                                       ((uint64_t)esr_sse << 16) <= lambda_q8 * 1024ULL) {
+                                skip_rest = true;
+                            } else if (esr.csbf == 1U && esr_rate_q8 <= (24U << 8) &&
+                                       esr_sse <= (skip_sse >> 4) &&
+                                       ((uint64_t)esr_sse << 16) <= lambda_q8 * 1536ULL) {
+                                skip_rest = true;
+                            }
+                        }
+                    }
+                } else {
+                    zcvid_lh_fit_lrf_fast(wmat, &step_lut, true, &spec_lrf);
+                    if (spec_lrf.level != 0) {
+                        zcvid_lh_spec_lrf_recon(&spec_lrf, spec_delta);
+                        spec_sse = zcvid_lh_sb_sse_clamp_i32(src_i32, pred_i32, spec_delta);
+                        uint32_t rs_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_SPEC_LRF)
+                                       + zcvid_lh_lrf_rate_q8(&m, &spec_lrf);
+                        uint64_t js = ((uint64_t)spec_sse << 16) + lambda_q8 * (uint64_t)rs_q8;
+                        if (js < best_j) {
+                            best_j = js;
+                            best_mode = ZCVID_LH_BLK_SPEC_LRF;
+                            if (spec_sse == 0U ||
+                                (spec_sse <= (skip_sse >> 4) && ((uint64_t)spec_sse << 16) <= lambda_q8 * 1024ULL)) {
+                                skip_rest = true;
+                            }
+                        }
+                    }
+                }
+
+                int16_t tq_lv[4][16];
+                uint32_t tq_cbp = 0U;
+                int32_t tq_delta[64];
+                const bool try_tq4 = !skip_rest &&
+                    !(use_esr && best_mode == ZCVID_LH_BLK_POLY_ESR &&
+                      esr.csbf == 1U && esr_rate_q8 <= (24U << 8) && esr_sse <= (skip_sse >> 3));
+                if (try_tq4) {
+                    memset(tq_delta, 0, sizeof(tq_delta));
+                    uint32_t tq_sse = 0U;
+                    uint32_t tq_rate_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_TQ4);
+                    for (uint32_t q = 0U; q < 4U; ++q) {
+                        uint32_t qx0 = (q & 1U) * 4U;
+                        uint32_t qy0 = (q >> 1) * 4U;
+                        int32_t qr[16];
+                        uint32_t sse0 = 0U;
+                        for (uint32_t y = 0U; y < 4U; ++y) {
+                            uint32_t base = (qy0 + y) * 8U + qx0;
+                            for (uint32_t x = 0U; x < 4U; ++x) {
+                                int32_t v = res[base + x];
+                                qr[y * 4U + x] = v;
+                                sse0 += (uint32_t)(v * v);
+                            }
+                        }
+                        uint32_t cbp0_q8 = zcvid_lh_cost_q8(&m.tq_cbp[q], 0U);
+                        uint32_t cbp1_q8 = zcvid_lh_cost_q8(&m.tq_cbp[q], 1U);
+                        uint64_t j0 = ((uint64_t)sse0 << 16) + lambda_q8 * (uint64_t)cbp0_q8;
+                        if (sse0 == 0U || j0 <= lambda_q8 * ((uint64_t)cbp1_q8 + 512ULL)) {
+                            tq_sse += sse0;
+                            tq_rate_q8 += cbp0_q8;
+                            continue;
+                        }
+                        int32_t qw[16];
+                        int16_t qlv[16];
+                        zcvid_lh_tq4_forward(qr, qw);
+                        uint32_t sig_mask = zcvid_lh_tq4_quant_fast(qw, &step_lut, is_inter, qlv);
+                        if (sig_mask == 0U) {
+                            tq_sse += sse0;
+                            tq_rate_q8 += cbp0_q8;
+                            continue;
+                        }
+                        uint32_t rq8 = zcvid_lh_tq4_rate_q8_mask(&m, qlv, sig_mask);
+                        int32_t qrec[16];
+                        zcvid_lh_tq4_recon_fast(qlv, sig_mask, &step_lut, qrec);
+                        uint32_t sse1 = zcvid_lh_quad_sse_clamp_i32(src_i32, pred_i32, q, qrec);
+                        uint64_t j1 = ((uint64_t)sse1 << 16) + lambda_q8 * (uint64_t)(cbp1_q8 + rq8);
+                        if (j1 < j0) {
+                            tq_cbp |= (1U << q);
+                            memcpy(tq_lv[q], qlv, sizeof(qlv));
+                            tq_sse += sse1;
+                            tq_rate_q8 += cbp1_q8 + rq8;
+                            for (uint32_t y = 0U; y < 4U; ++y) {
+                                uint32_t base = (qy0 + y) * 8U + qx0;
+                                for (uint32_t x = 0U; x < 4U; ++x) {
+                                    tq_delta[base + x] = qrec[y * 4U + x];
+                                }
+                            }
+                        } else {
+                            tq_sse += sse0;
+                            tq_rate_q8 += cbp0_q8;
+                        }
+                    }
+                    if (tq_cbp != 0U) {
+                        uint64_t jt = ((uint64_t)tq_sse << 16) + lambda_q8 * (uint64_t)tq_rate_q8;
+                        if (jt < best_j) {
+                            best_j = jt;
+                            best_mode = ZCVID_LH_BLK_TQ4;
+                        }
+                    }
+                }
+
+                zcvid_lh_lrf_t lrf1;
+                int32_t lrf1_delta[64];
+                int16_t cas_lv[4][16];
+                uint32_t cas_cbp = 0U;
+                int32_t cas_delta[64];
+                lrf1.level = 0;
+
+                const bool try_spatial_lrf = !skip_rest
+                    && best_j > lambda_q8 * (10ULL << 8)
+                    && !(best_mode == ZCVID_LH_BLK_SPEC_LRF && spec_sse <= (skip_sse >> 3))
+                    && !(best_mode == ZCVID_LH_BLK_POLY_ESR && esr_rate_q8 <= (24U << 8) && esr_sse <= (skip_sse >> 3));
+
+                if (try_spatial_lrf) {
+                    zcvid_lh_fit_lrf_fast(res, &step_lut, false, &lrf1);
+                    if (lrf1.level != 0) {
+                        memset(lrf1_delta, 0, sizeof(lrf1_delta));
+                        zcvid_lh_recon_lrf_add(&lrf1, lrf1_delta);
+                        uint32_t sse1 = zcvid_lh_sb_sse_clamp_i32(src_i32, pred_i32, lrf1_delta);
+                        uint32_t lrf1_rq8 = zcvid_lh_lrf_rate_q8(&m, &lrf1);
+                        uint32_t r1_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_LRF1) + lrf1_rq8;
+                        uint64_t j1 = ((uint64_t)sse1 << 16) + lambda_q8 * (uint64_t)r1_q8;
+                        if (j1 < best_j) {
+                            best_j = j1;
+                            best_mode = ZCVID_LH_BLK_LRF1;
+                        }
+                        if (sse1 < (skip_sse * 3U) / 4U && ((uint64_t)sse1 << 16) > lambda_q8 * 512ULL) {
+                            memcpy(cas_delta, lrf1_delta, sizeof(lrf1_delta));
+                            uint32_t cas_sse = 0U;
+                            uint32_t cas_rate_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_CASCADE) + lrf1_rq8;
+                            for (uint32_t q = 0U; q < 4U; ++q) {
+                                uint32_t qx0 = (q & 1U) * 4U;
+                                uint32_t qy0 = (q >> 1) * 4U;
+                                int32_t qr[16], qbase[16];
+                                for (uint32_t y = 0U; y < 4U; ++y) {
+                                    uint32_t base = (qy0 + y) * 8U + qx0;
+                                    for (uint32_t x = 0U; x < 4U; ++x) {
+                                        int32_t b = lrf1_delta[base + x];
+                                        qbase[y * 4U + x] = b;
+                                        qr[y * 4U + x] = res[base + x] - b;
+                                    }
+                                }
+                                uint32_t sse0 = zcvid_lh_quad_sse_clamp_i32(src_i32, pred_i32, q, qbase);
+                                uint32_t cbp0_q8 = zcvid_lh_cost_q8(&m.tq_cbp[q], 0U);
+                                uint32_t cbp1_q8 = zcvid_lh_cost_q8(&m.tq_cbp[q], 1U);
+                                uint64_t jq0 = ((uint64_t)sse0 << 16) + lambda_q8 * (uint64_t)cbp0_q8;
+                                if (sse0 == 0U || jq0 <= lambda_q8 * ((uint64_t)cbp1_q8 + 512ULL)) {
+                                    cas_sse += sse0;
+                                    cas_rate_q8 += cbp0_q8;
+                                    continue;
+                                }
+                                int32_t qw[16];
+                                int16_t qlv[16];
+                                zcvid_lh_tq4_forward(qr, qw);
+                                uint32_t sig_mask = zcvid_lh_tq4_quant_fast(qw, &step_lut, is_inter, qlv);
+                                if (sig_mask == 0U) {
+                                    cas_sse += sse0;
+                                    cas_rate_q8 += cbp0_q8;
+                                    continue;
+                                }
+                                uint32_t rq8 = zcvid_lh_tq4_rate_q8_mask(&m, qlv, sig_mask);
+                                int32_t qrec[16], qcomb[16];
+                                zcvid_lh_tq4_recon_fast(qlv, sig_mask, &step_lut, qrec);
+                                for (int k = 0; k < 16; ++k) qcomb[k] = qbase[k] + qrec[k];
+                                uint32_t csse1 = zcvid_lh_quad_sse_clamp_i32(src_i32, pred_i32, q, qcomb);
+                                uint64_t jq1 = ((uint64_t)csse1 << 16) + lambda_q8 * (uint64_t)(cbp1_q8 + rq8);
+                                if (jq1 < jq0) {
+                                    cas_cbp |= (1U << q);
+                                    memcpy(cas_lv[q], qlv, sizeof(qlv));
+                                    cas_sse += csse1;
+                                    cas_rate_q8 += cbp1_q8 + rq8;
+                                    for (uint32_t y = 0U; y < 4U; ++y) {
+                                        uint32_t base = (qy0 + y) * 8U + qx0;
+                                        for (uint32_t x = 0U; x < 4U; ++x) {
+                                            cas_delta[base + x] = qcomb[y * 4U + x];
+                                        }
+                                    }
+                                } else {
+                                    cas_sse += sse0;
+                                    cas_rate_q8 += cbp0_q8;
+                                }
+                            }
+                            if (cas_cbp != 0U) {
+                                uint64_t jc = ((uint64_t)cas_sse << 16) + lambda_q8 * (uint64_t)cas_rate_q8;
+                                if (jc < best_j) {
+                                    best_j = jc;
+                                    best_mode = ZCVID_LH_BLK_CASCADE;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                zcvid_lh_encode_mode(&rc, &m, codec, skip_ctx, best_mode);
+                if (out_stats) out_stats->count[(unsigned)best_mode]++;
+                const int32_t *final_delta = NULL;
+                if (best_mode == ZCVID_LH_BLK_TQ4) {
+                    for (uint32_t q = 0U; q < 4U; ++q) {
+                        uint32_t act = (tq_cbp >> q) & 1U;
+                        zcrudp_rc_enc_bit(&rc, &m.tq_cbp[q], act);
+                        if (act) zcvid_lh_tq4_encode_quad(&rc, &m, tq_lv[q]);
+                    }
+                    final_delta = tq_delta;
+                } else if (best_mode == ZCVID_LH_BLK_LRF1) {
+                    zcvid_lh_lrf_encode(&rc, &m, &lrf1);
+                    final_delta = lrf1_delta;
+                } else if (best_mode == ZCVID_LH_BLK_CASCADE) {
+                    zcvid_lh_lrf_encode(&rc, &m, &lrf1);
+                    for (uint32_t q = 0U; q < 4U; ++q) {
+                        uint32_t act = (cas_cbp >> q) & 1U;
+                        zcrudp_rc_enc_bit(&rc, &m.tq_cbp[q], act);
+                        if (act) zcvid_lh_tq4_encode_quad(&rc, &m, cas_lv[q]);
+                    }
+                    final_delta = cas_delta;
+                } else if (best_mode == ZCVID_LH_BLK_SPEC_LRF) {
+                    zcvid_lh_lrf_encode(&rc, &m, &spec_lrf);
+                    final_delta = spec_delta;
+                } else if (best_mode == ZCVID_LH_BLK_POLY_ESR) {
+                    zcvid_lh_esr_encode(&rc, &m, &esr);
+                    final_delta = esr_delta;
+                }
+                if (out_rec) zcvid_lh_store_sb_clamp_u8(pred, w, bx, by, final_delta, out_rec);
+                left_nz = (best_mode != ZCVID_LH_BLK_SKIP) ? 1U : 0U;
+                ctx->up_row[sbx] = left_nz;
+                if (rc.overflow) return 0U;
+            } else {
+                uint32_t skip_sse = zcvid_lh_sb_sse_clamp(src, pred, w, bx, by, NULL, NULL);
+                double skip_j = (double)skip_sse + lambda * ((double)zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_SKIP) / 256.0);
+                uint32_t min_nonskip_mode_q8 = zcvid_lh_min_nonskip_mode_q8(&m, codec, skip_ctx);
+                double min_nonskip_j = lambda * ((double)min_nonskip_mode_q8 / 256.0);
+                if (skip_sse == 0U || skip_j <= min_nonskip_j) {
+                    zcvid_lh_encode_mode(&rc, &m, codec, skip_ctx, ZCVID_LH_BLK_SKIP);
+                    if (out_stats) out_stats->count[(unsigned)ZCVID_LH_BLK_SKIP]++;
+                    if (out_rec) zcvid_lh_store_sb_clamp_u8(pred, w, bx, by, NULL, out_rec);
+                    left_nz = 0U;
+                    ctx->up_row[sbx] = 0U;
+                    if (rc.overflow) return 0U;
+                    continue;
+                }
+
+                int32_t res[64];
+                for (uint32_t y = 0U; y < 8U; ++y) {
+                    for (uint32_t x = 0U; x < 8U; ++x) {
+                        size_t idx = (size_t)(by + y) * w + (bx + x);
+                        res[y * 8U + x] = (int32_t)src[idx] - (int32_t)pred[idx];
+                    }
+                }
+                zcvid_lh_blk_mode_t best_mode = ZCVID_LH_BLK_SKIP;
+                double best_j = skip_j;
+
+                int16_t tq_lv[4][16];
+                uint32_t tq_cbp = 0U;
+                int32_t tq_delta[64];
+                memset(tq_lv, 0, sizeof(tq_lv));
+                memset(tq_delta, 0, sizeof(tq_delta));
+                if (codec == ZCVID_LH_TQ4 || codec >= ZCVID_LH_HYBRID_RDO) {
+                    uint32_t tq_sse = 0U;
+                    uint32_t tq_rate_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_TQ4);
+                    for (uint32_t q = 0U; q < 4U; ++q) {
+                        uint32_t qx = bx + (q & 1U) * 4U;
+                        uint32_t qy = by + (q >> 1) * 4U;
+                        int32_t qr[16], qw[16], qrec[16];
+                        int16_t qlv[16];
+                        for (uint32_t y = 0U; y < 4U; ++y) {
+                            for (uint32_t x = 0U; x < 4U; ++x) {
+                                qr[y * 4U + x] = res[((q >> 1) * 4U + y) * 8U + (q & 1U) * 4U + x];
+                            }
+                        }
+                        zcvid_lh_tq4_forward(qr, qw);
+                        zcvid_lh_tq4_quant(qw, qp, is_inter, qlv);
+                        zcvid_lh_tq4_recon(qlv, qp, qrec);
+                        uint32_t sse0 = zcvid_lh_quad_sse_clamp(src, pred, w, qx, qy, NULL, NULL);
+                        uint32_t sse1 = zcvid_lh_quad_sse_clamp(src, pred, w, qx, qy, qrec, NULL);
+                        uint32_t rq8 = zcvid_lh_tq4_rate_q8(&m, qlv);
+                        double j0 = (double)sse0 + lambda * ((double)zcvid_lh_cost_q8(&m.tq_cbp[q], 0U) / 256.0);
+                        double j1 = (double)sse1 + lambda * ((double)(zcvid_lh_cost_q8(&m.tq_cbp[q], 1U) + rq8) / 256.0);
+                        if (rq8 > 0U && j1 < j0) {
+                            tq_cbp |= (1U << q);
+                            memcpy(tq_lv[q], qlv, sizeof(qlv));
+                            tq_sse += sse1;
+                            tq_rate_q8 += zcvid_lh_cost_q8(&m.tq_cbp[q], 1U) + rq8;
+                            for (uint32_t y = 0U; y < 4U; ++y) {
+                                for (uint32_t x = 0U; x < 4U; ++x) {
+                                    tq_delta[((q >> 1) * 4U + y) * 8U + (q & 1U) * 4U + x] = qrec[y * 4U + x];
+                                }
+                            }
+                        } else {
+                            tq_sse += sse0;
+                            tq_rate_q8 += zcvid_lh_cost_q8(&m.tq_cbp[q], 0U);
+                        }
+                    }
+                    if (tq_cbp != 0U) {
+                        double j = (double)tq_sse + lambda * ((double)tq_rate_q8 / 256.0);
+                        if (j < best_j) {
+                            best_j = j;
+                            best_mode = ZCVID_LH_BLK_TQ4;
+                        }
+                    }
+                }
+
+                zcvid_lh_lrf_t lrf1, lrf2;
+                int32_t lrf1_delta[64], lrf2_delta[64];
+                memset(&lrf1, 0, sizeof(lrf1));
+                memset(&lrf2, 0, sizeof(lrf2));
+                memset(lrf1_delta, 0, sizeof(lrf1_delta));
+                memset(lrf2_delta, 0, sizeof(lrf2_delta));
+                if (codec >= ZCVID_LH_LRF1) {
+                    zcvid_lh_fit_lrf(res, qp, false, &lrf1);
+                    if (lrf1.level != 0) {
+                        zcvid_lh_recon_lrf_add(&lrf1, lrf1_delta);
+                        uint32_t sse1 = zcvid_lh_sb_sse_clamp(src, pred, w, bx, by, lrf1_delta, NULL);
+                        uint32_t r1_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_LRF1)
+                                       + zcvid_lh_lrf_rate_q8(&m, &lrf1);
+                        double j1 = (double)sse1 + lambda * ((double)r1_q8 / 256.0);
+                        if (j1 < best_j) {
+                            best_j = j1;
+                            best_mode = ZCVID_LH_BLK_LRF1;
+                        }
+                        if (codec >= ZCVID_LH_LRF2) {
+                            int32_t res2[64];
+                            for (int k = 0; k < 64; ++k) res2[k] = res[k] - lrf1_delta[k];
+                            zcvid_lh_fit_lrf(res2, qp, false, &lrf2);
+                            if (lrf2.level != 0) {
+                                memcpy(lrf2_delta, lrf1_delta, sizeof(lrf1_delta));
+                                zcvid_lh_recon_lrf_add(&lrf2, lrf2_delta);
+                                uint32_t sse2 = zcvid_lh_sb_sse_clamp(src, pred, w, bx, by, lrf2_delta, NULL);
+                                uint32_t r2_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_LRF2)
+                                               + zcvid_lh_lrf_rate_q8(&m, &lrf1)
+                                               + zcvid_lh_lrf_rate_q8(&m, &lrf2);
+                                double j2 = (double)sse2 + lambda * ((double)r2_q8 / 256.0);
+                                if (j2 < best_j) {
+                                    best_j = j2;
+                                    best_mode = ZCVID_LH_BLK_LRF2;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                int16_t cas_lv[4][16];
+                uint32_t cas_cbp = 0U;
+                int32_t cas_delta[64];
+                memset(cas_lv, 0, sizeof(cas_lv));
+                memset(cas_delta, 0, sizeof(cas_delta));
+                if (codec >= ZCVID_LH_HYBRID_CASCADE && lrf1.level != 0) {
+                    memcpy(cas_delta, lrf1_delta, sizeof(lrf1_delta));
+                    uint32_t cas_sse = 0U;
+                    uint32_t cas_rate_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_CASCADE)
+                                         + zcvid_lh_lrf_rate_q8(&m, &lrf1);
+                    for (uint32_t q = 0U; q < 4U; ++q) {
+                        uint32_t qx = bx + (q & 1U) * 4U;
+                        uint32_t qy = by + (q >> 1) * 4U;
+                        int32_t qr[16], qw[16], qrec[16], qbase[16], qcomb[16];
+                        int16_t qlv[16];
+                        for (uint32_t y = 0U; y < 4U; ++y) {
+                            for (uint32_t x = 0U; x < 4U; ++x) {
+                                uint32_t si = ((q >> 1) * 4U + y) * 8U + (q & 1U) * 4U + x;
+                                qbase[y * 4U + x] = lrf1_delta[si];
+                                qr[y * 4U + x] = res[si] - lrf1_delta[si];
+                            }
+                        }
+                        zcvid_lh_tq4_forward(qr, qw);
+                        zcvid_lh_tq4_quant(qw, qp, is_inter, qlv);
+                        zcvid_lh_tq4_recon(qlv, qp, qrec);
+                        for (int k = 0; k < 16; ++k) qcomb[k] = qbase[k] + qrec[k];
+                        uint32_t sse0 = zcvid_lh_quad_sse_clamp(src, pred, w, qx, qy, qbase, NULL);
+                        uint32_t sse1 = zcvid_lh_quad_sse_clamp(src, pred, w, qx, qy, qcomb, NULL);
+                        uint32_t rq8 = zcvid_lh_tq4_rate_q8(&m, qlv);
+                        double j0 = (double)sse0 + lambda * ((double)zcvid_lh_cost_q8(&m.tq_cbp[q], 0U) / 256.0);
+                        double j1 = (double)sse1 + lambda * ((double)(zcvid_lh_cost_q8(&m.tq_cbp[q], 1U) + rq8) / 256.0);
+                        if (rq8 > 0U && j1 < j0) {
+                            cas_cbp |= (1U << q);
+                            memcpy(cas_lv[q], qlv, sizeof(qlv));
+                            cas_sse += sse1;
+                            cas_rate_q8 += zcvid_lh_cost_q8(&m.tq_cbp[q], 1U) + rq8;
+                            for (uint32_t y = 0U; y < 4U; ++y) {
+                                for (uint32_t x = 0U; x < 4U; ++x) {
+                                    cas_delta[((q >> 1) * 4U + y) * 8U + (q & 1U) * 4U + x] = qcomb[y * 4U + x];
+                                }
+                            }
+                        } else {
+                            cas_sse += sse0;
+                            cas_rate_q8 += zcvid_lh_cost_q8(&m.tq_cbp[q], 0U);
+                        }
+                    }
+                    if (cas_cbp != 0U) {
+                        double jc = (double)cas_sse + lambda * ((double)cas_rate_q8 / 256.0);
+                        if (jc < best_j) {
+                            best_j = jc;
+                            best_mode = ZCVID_LH_BLK_CASCADE;
+                        }
+                    }
+                }
+
+                zcvid_lh_lrf_t spec_lrf;
+                int32_t spec_delta[64];
+                memset(&spec_lrf, 0, sizeof(spec_lrf));
+                memset(spec_delta, 0, sizeof(spec_delta));
+                if (codec == ZCVID_LH_HYBRID_FULL) {
+                    int32_t wmat[64];
+                    zcvid_lh_dct8_fwd(res, wmat);
+                    zcvid_lh_fit_lrf(wmat, qp, true, &spec_lrf);
+                    if (spec_lrf.level != 0) {
+                        zcvid_lh_spec_lrf_recon(&spec_lrf, spec_delta);
+                        uint32_t sses = zcvid_lh_sb_sse_clamp(src, pred, w, bx, by, spec_delta, NULL);
+                        uint32_t rs_q8 = zcvid_lh_mode_rate_q8(&m, codec, skip_ctx, ZCVID_LH_BLK_SPEC_LRF)
+                                       + zcvid_lh_lrf_rate_q8(&m, &spec_lrf);
+                        double js = (double)sses + lambda * ((double)rs_q8 / 256.0);
+                        if (js < best_j) {
+                            best_j = js;
+                            best_mode = ZCVID_LH_BLK_SPEC_LRF;
+                        }
+                    }
+                }
+
+                zcvid_lh_encode_mode(&rc, &m, codec, skip_ctx, best_mode);
+                if (out_stats) out_stats->count[(unsigned)best_mode]++;
+                const int32_t *final_delta = NULL;
+                if (best_mode == ZCVID_LH_BLK_TQ4) {
+                    for (uint32_t q = 0U; q < 4U; ++q) {
+                        uint32_t act = (tq_cbp >> q) & 1U;
+                        zcrudp_rc_enc_bit(&rc, &m.tq_cbp[q], act);
+                        if (act) zcvid_lh_tq4_encode_quad(&rc, &m, tq_lv[q]);
+                    }
+                    final_delta = tq_delta;
+                } else if (best_mode == ZCVID_LH_BLK_LRF1) {
+                    zcvid_lh_lrf_encode(&rc, &m, &lrf1);
+                    final_delta = lrf1_delta;
+                } else if (best_mode == ZCVID_LH_BLK_LRF2) {
+                    zcvid_lh_lrf_encode(&rc, &m, &lrf1);
+                    zcvid_lh_lrf_encode(&rc, &m, &lrf2);
+                    final_delta = lrf2_delta;
+                } else if (best_mode == ZCVID_LH_BLK_CASCADE) {
+                    zcvid_lh_lrf_encode(&rc, &m, &lrf1);
+                    for (uint32_t q = 0U; q < 4U; ++q) {
+                        uint32_t act = (cas_cbp >> q) & 1U;
+                        zcrudp_rc_enc_bit(&rc, &m.tq_cbp[q], act);
+                        if (act) zcvid_lh_tq4_encode_quad(&rc, &m, cas_lv[q]);
+                    }
+                    final_delta = cas_delta;
+                } else if (best_mode == ZCVID_LH_BLK_SPEC_LRF) {
+                    zcvid_lh_lrf_encode(&rc, &m, &spec_lrf);
+                    final_delta = spec_delta;
+                }
+                if (out_rec) zcvid_lh_store_sb_clamp_u8(pred, w, bx, by, final_delta, out_rec);
+                left_nz = (best_mode != ZCVID_LH_BLK_SKIP) ? 1U : 0U;
+                ctx->up_row[sbx] = left_nz;
+                if (rc.overflow) return 0U;
+            }
+        }
+    }
+
+    size_t body = zcrudp_rc_enc_finish(&rc);
+    if (rc.overflow) return 0U;
+    if (body == 0U) {
+        if (out_cap < 13U) return 0U;
+        out_bs[12] = 0U;
+        body = 1U;
+    }
+    return 12U + body;
 }
 
 #ifdef __cplusplus

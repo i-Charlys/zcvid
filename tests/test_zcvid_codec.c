@@ -16,6 +16,7 @@
 #include "zcvid_codec.h"
 #include "zcvid_mt.h"
 #include "zcvid_zcrudp_bridge.h"
+#include "zcvid_parallel_intra_mv.h"
 
 static inline uint64_t read_ns(void) {
     struct timespec ts;
@@ -1895,6 +1896,275 @@ static void test_detailed_photo_pan_prediction(void) {
     printf("       PASSED\n");
 }
 
+static void test_m4_validation_and_early_skip_parity(void) {
+    printf("[TEST] M4 Problem #7 sentinel safety + Problem #4/#9 early-skip & buddy parity...\n");
+
+    /* 1. Problem #7: Sentinel-protected rejection on malformed containers */
+    {
+        enum { W = 64U, H = 64U, NP = W * H };
+        uint8_t canvas[W * H];
+        uint8_t delta[W * H];
+        uint8_t out_dec[NP];
+        memset(canvas, 0xA5, sizeof(canvas));
+        memset(delta, 0x5A, sizeof(delta));
+        memset(out_dec, 0xA5, sizeof(out_dec));
+
+        zcrudp_zcvid_config_t cfg = {
+            .width = W, .height = H, .pixfmt = ZCRUDP_ZCVID_FMT_NV12,
+            .delta_min = 2, .delta_max = 32, .threshold = 2,
+            .gamma_q8 = 254, .neutral_y = 128, .mtu_payload = 1400,
+            .entropy = ZCRUDP_ZCVID_EC_ALL
+        };
+        uint8_t bad_pkt[32];
+        memset(bad_pkt, 0, sizeof(bad_pkt));
+        bad_pkt[0] = 0x56U; bad_pkt[1] = 0x54U;
+        bad_pkt[2] = ZCRUDP_ZCVID_MAKE_PF(ZCRUDP_ZCVID_FMT_NV12, ZCRUDP_ZCVID_PKT_DELTA_EC);
+        bad_pkt[3] = 0U;
+        bad_pkt[6] = 0xFFU; bad_pkt[7] = 0xFFU; /* huge start_block */
+        bad_pkt[10] = 10U;
+        assert(!zcrudp_zcvid_decode_packet(bad_pkt, sizeof(bad_pkt), canvas, delta, NP, &cfg, NULL));
+
+        uint8_t valid_pkt[16];
+        memset(valid_pkt, 0, sizeof(valid_pkt));
+        valid_pkt[0] = 0x56U; valid_pkt[1] = 0x54U;
+        valid_pkt[2] = ZCRUDP_ZCVID_MAKE_PF(ZCRUDP_ZCVID_FMT_NV12, ZCRUDP_ZCVID_PKT_INTRA);
+        valid_pkt[3] = 0U; /* plane Y */
+        valid_pkt[10] = 4U; /* num_tokens = 4 raw bytes */
+        const uint8_t *fused_ptrs[2] = { valid_pkt, bad_pkt };
+        const size_t fused_lens[2] = { sizeof(valid_pkt), sizeof(bad_pkt) };
+        assert(!zcrudp_zcvid_decode_packets_fused(fused_ptrs, fused_lens, 2U, canvas, delta, NP, &cfg));
+
+        /* Validate sentinel untouched after bad PKT, ZCLH, ZCLS, ZCMV, ZCRB */
+        uint8_t bad_zclh[32];
+        memset(bad_zclh, 0, sizeof(bad_zclh));
+        memcpy(bad_zclh, "ZCLH", 4);
+        bad_zclh[4] = (uint8_t)W; bad_zclh[6] = (uint8_t)H;
+        bad_zclh[9] = 99U; /* bad qp > 51 */
+        assert(zcvid_lh_decode_frame(bad_zclh, sizeof(bad_zclh), canvas, W, H, out_dec) != 0);
+
+        zcvid_lh_mt_pool_t mt_pool;
+        assert(zcvid_lh_mt_pool_init(&mt_pool, 2U, W, H));
+        uint8_t bad_zcls[32];
+        memset(bad_zcls, 0, sizeof(bad_zcls));
+        memcpy(bad_zcls, "ZCLS", 4);
+        bad_zcls[4] = (uint8_t)W; bad_zcls[6] = (uint8_t)H;
+        bad_zcls[8] = (uint8_t)ZCVID_LH_HYBRID_ESR;
+        bad_zcls[9] = 99U; /* bad qp > 51 */
+        bad_zcls[11] = 2U;
+        assert(zcvid_lh_mt_decode_frame(&mt_pool, bad_zcls, sizeof(bad_zcls), canvas, W, H, out_dec) != 0);
+        zcvid_lh_mt_pool_destroy(&mt_pool);
+
+        uint8_t bad_zcmv[40];
+        memset(bad_zcmv, 0, sizeof(bad_zcmv));
+        memcpy(bad_zcmv, "ZCMV", 4);
+        bad_zcmv[4] = (uint8_t)W; bad_zcmv[6] = (uint8_t)H;
+        bad_zcmv[8] = 20U; bad_zcmv[9] = 1U;
+        bad_zcmv[12] = 4U; /* mv_bytes=4, but embedded ZCLH invalid */
+        assert(zcvid_pim_decode_inter_mv(bad_zcmv, sizeof(bad_zcmv), canvas, W, H, out_dec) != 0);
+
+        uint8_t bad_zcrb[32];
+        memset(bad_zcrb, 0, sizeof(bad_zcrb));
+        memcpy(bad_zcrb, "ZCRB", 4);
+        bad_zcrb[4] = (uint8_t)W; bad_zcrb[6] = (uint8_t)H;
+        bad_zcrb[8] = 20U; bad_zcrb[9] = 7U; /* bad flags */
+        assert(zcvid_pim_decode_intra_rb(bad_zcrb, sizeof(bad_zcrb), W, H, out_dec) != 0);
+
+        for (size_t i = 0U; i < sizeof(canvas); ++i) {
+            assert(canvas[i] == 0xA5U);
+            assert(delta[i] == 0x5AU);
+        }
+        for (size_t i = 0U; i < NP; ++i) {
+            assert(out_dec[i] == 0xA5U);
+        }
+    }
+
+    /* 2. Problem #4: zcvid_lh_cert_ctx_t + zcvid_lh_encode_frame_cert bit-exact parity */
+    {
+        enum { W = 128U, H = 64U, NP = W * H };
+        uint8_t *src  = (uint8_t *)malloc(NP);
+        uint8_t *pred = (uint8_t *)malloc(NP);
+        uint8_t *src2 = (uint8_t *)malloc(NP);
+        uint8_t *bs0  = (uint8_t *)malloc(65536U);
+        uint8_t *bs1  = (uint8_t *)malloc(65536U);
+        uint8_t *rec0 = (uint8_t *)malloc(NP);
+        uint8_t *rec1 = (uint8_t *)malloc(NP);
+        uint8_t *dec1 = (uint8_t *)malloc(NP);
+        assert(src && pred && src2 && bs0 && bs1 && rec0 && rec1 && dec1);
+
+        for (uint32_t y = 0U; y < H; ++y) {
+            for (uint32_t x = 0U; x < W; ++x) {
+                uint8_t base = (uint8_t)((x * 3U + y * 5U) & 255U);
+                pred[y * W + x] = base;
+                src[y * W + x]  = (x < 96U) ? base : (uint8_t)((base + 19U) & 255U);
+                src2[y * W + x] = (x < 96U) ? (uint8_t)(base ^ ((x & 1U) ? 1U : 0U))
+                                            : (uint8_t)((base + 21U) & 255U);
+            }
+        }
+
+        for (int m = 0; m < 2; ++m) {
+            zcvid_lh_codec_t mode = (m == 0) ? ZCVID_LH_HYBRID_RDO : ZCVID_LH_HYBRID_ESR;
+            zcvid_lh_cert_ctx_t cctx;
+            assert(zcvid_lh_cert_ctx_init(&cctx, W, H, 26U, mode));
+
+            /* Frame 1 initializes KV certificate reference */
+            size_t len_f1 = zcvid_lh_encode_frame_cert(&cctx, mode, src, pred, W, H, 26U, true,
+                                                       bs1, 65536U, rec1, NULL);
+            size_t len_ref1 = zcvid_lh_encode_frame(mode, src, pred, W, H, 26U, true,
+                                                    bs0, 65536U, rec0, NULL);
+            assert(len_f1 > 0U && len_f1 == len_ref1);
+            assert(memcmp(bs0, bs1, len_f1) == 0);
+
+            /* Frame 2 certifies unchanged/tiny-delta stationary MBs via SKIP_OUTSIDE */
+            size_t len0 = zcvid_lh_encode_frame(mode, src2, pred, W, H, 26U, true,
+                                                bs0, 65536U, rec0, NULL);
+            size_t len1 = zcvid_lh_encode_frame_cert(&cctx, mode, src2, pred, W, H, 26U, true,
+                                                     bs1, 65536U, rec1, NULL);
+            assert(len0 > 0U && len1 == len0);
+            assert(memcmp(bs0, bs1, len0) == 0);
+            assert(memcmp(rec0, rec1, NP) == 0);
+            assert(cctx.cert_mb_skips > 0ULL);
+            assert(zcvid_lh_decode_frame(bs1, len1, pred, W, H, dec1) == 0);
+            assert(memcmp(dec1, rec1, NP) == 0);
+            zcvid_lh_cert_ctx_destroy(&cctx);
+        }
+        free(src); free(pred); free(src2); free(bs0); free(bs1); free(rec0); free(rec1); free(dec1);
+    }
+
+    /* 3. Problems #4 & #9: zcvid_pim_workspace_t + sse0 skip + ZcBuddyAlloc coalescing */
+    {
+        enum { W = 128U, H = 64U, NP = W * H };
+        uint8_t *cur  = (uint8_t *)malloc(NP);
+        uint8_t *prev = (uint8_t *)malloc(NP);
+        uint8_t *bs   = (uint8_t *)malloc(65536U);
+        uint8_t *rec  = (uint8_t *)malloc(NP);
+        uint8_t *dec  = (uint8_t *)malloc(NP);
+        assert(cur && prev && bs && rec && dec);
+
+        for (uint32_t y = 0U; y < H; ++y) {
+            for (uint32_t x = 0U; x < W; ++x) {
+                uint8_t v = (uint8_t)(40 + ((x * 5U + y * 3U) & 127U));
+                prev[y * W + x] = v;
+                /* Left half (x < 64) 100% stationary -> exact sse0 == 0U skips; right half panned */
+                cur[y * W + x]  = (x < 64U) ? v : (uint8_t)(40 + (((x + 2U) * 5U + (y + 1U) * 3U) & 127U));
+            }
+        }
+
+        zcvid_pim_workspace_t ws;
+        assert(zcvid_pim_workspace_init(&ws, W, H, 16U));
+        const zcvid_pim_mv_mode_t modes[3] = {
+            ZCVID_PIM_MV_TILE32, ZCVID_PIM_MV_QUADTREE, ZCVID_PIM_MV_WEIL16
+        };
+        for (int mi = 0; mi < 3; ++mi) {
+            zcvid_pim_workspace_reset_stats(&ws);
+            size_t bsz = zcvid_pim_encode_inter_mv_ws(modes[mi], cur, prev, W, H, 24U,
+                                                      bs, 65536U, NULL, rec, NULL, &ws);
+            assert(bsz > 32U);
+            assert(ws.zero_mv_skips >= 4U); /* 4 stationary 32x32 tiles on left half */
+            assert(ws.buddy_coalesced_ok);
+            assert(zc_buddy_verify_fully_coalesced(&ws.buddy));
+            assert(zcvid_pim_decode_inter_mv(bs, bsz, prev, W, H, dec) == 0);
+            assert(memcmp(dec, rec, NP) == 0);
+        }
+        zcvid_pim_workspace_destroy(&ws);
+        free(cur); free(prev); free(bs); free(rec); free(dec);
+    }
+
+    printf("       PASSED\n");
+}
+
+static void test_zcmv_stationary_min_len_and_truncation(void) {
+    printf("[TEST] Stationary ZCMV (len=30/31 across TILE32/QUADTREE/WEIL16) & truncation checks...\n");
+
+    enum { W = 32U, H = 32U, NP = W * H };
+    uint8_t *cur  = (uint8_t *)malloc(NP);
+    uint8_t *prev = (uint8_t *)malloc(NP);
+    uint8_t *bs   = (uint8_t *)malloc(4096U);
+    uint8_t *rec  = (uint8_t *)malloc(NP);
+    uint8_t *dec  = (uint8_t *)malloc(NP);
+    assert(cur && prev && bs && rec && dec);
+
+    zcvid_pim_workspace_t ws;
+    assert(zcvid_pim_workspace_init(&ws, W, H, 16U));
+
+    const zcvid_pim_mv_mode_t modes[3] = {
+        ZCVID_PIM_MV_TILE32, ZCVID_PIM_MV_QUADTREE, ZCVID_PIM_MV_WEIL16
+    };
+
+    bool saw_len30 = false;
+    bool saw_len31 = false;
+    uint8_t sample_len30[30];
+    uint8_t sample_len31[31];
+    memset(sample_len30, 0, sizeof(sample_len30));
+    memset(sample_len31, 0, sizeof(sample_len31));
+
+    for (int pat = 0; pat < 2; ++pat) {
+        for (uint32_t y = 0U; y < H; ++y) {
+            for (uint32_t x = 0U; x < W; ++x) {
+                uint8_t v = (pat == 0)
+                    ? (uint8_t)((x * 17U + y * 31U + (x * x + y * y) / 3U) & 0xFFU)
+                    : (uint8_t)((x * 7U + (x * x) / 3U) & 0xFFU);
+                cur[y * W + x]  = v;
+                prev[y * W + x] = v;
+            }
+        }
+
+        for (int mi = 0; mi < 3; ++mi) {
+            for (int use_ws = 0; use_ws < 2; ++use_ws) {
+                size_t mv_bytes = 0U;
+                size_t len = 0U;
+                if (use_ws) {
+                    zcvid_pim_workspace_reset_stats(&ws);
+                    len = zcvid_pim_encode_inter_mv_ws(modes[mi], cur, prev, W, H, 24U,
+                                                       bs, 4096U, NULL, rec, &mv_bytes, &ws);
+                    assert(ws.zero_mv_skips == 1U);
+                    assert(ws.buddy_coalesced_ok);
+                    assert(zc_buddy_verify_fully_coalesced(&ws.buddy));
+                } else {
+                    len = zcvid_pim_encode_inter_mv(modes[mi], cur, prev, W, H, 24U,
+                                                    bs, 4096U, NULL, rec, &mv_bytes);
+                }
+
+                assert(len == 30U || len == 31U);
+                assert(mv_bytes == (len - 29U));
+                assert(zcvid_zcv_validate_zcmv(bs, len, W, H) == ZCVID_ZCV_OK);
+                assert(memcmp(rec, cur, NP) == 0);
+
+                memset(dec, 0xA5, NP);
+                assert(zcvid_pim_decode_inter_mv(bs, len, prev, W, H, dec) == 0);
+                assert(memcmp(dec, cur, NP) == 0);
+
+                if (len == 30U) {
+                    if (!saw_len30) memcpy(sample_len30, bs, 30U);
+                    saw_len30 = true;
+                } else {
+                    if (!saw_len31) memcpy(sample_len31, bs, 31U);
+                    saw_len31 = true;
+                }
+            }
+        }
+    }
+
+    assert(saw_len30 && saw_len31);
+
+    /* Negative truncation checks: 29B and mv_bytes=2 with len=30 -> ZCVID_ZCV_ERR_TRUNCATED */
+    memset(dec, 0xA5, NP);
+    assert(zcvid_zcv_validate_zcmv(sample_len30, 29U, W, H) == ZCVID_ZCV_ERR_TRUNCATED);
+    assert(zcvid_pim_decode_inter_mv(sample_len30, 29U, prev, W, H, dec) != 0);
+    assert(zcvid_zcv_validate_zcmv(sample_len31, 30U, W, H) == ZCVID_ZCV_ERR_TRUNCATED);
+    assert(zcvid_pim_decode_inter_mv(sample_len31, 30U, prev, W, H, dec) != 0);
+    for (size_t i = 0U; i < NP; ++i) {
+        assert(dec[i] == 0xA5U);
+    }
+
+    zcvid_pim_workspace_destroy(&ws);
+    free(cur);
+    free(prev);
+    free(bs);
+    free(rec);
+    free(dec);
+    printf("       PASSED\n");
+}
+
 int main(void) {
     printf("=== zcrudp Zcvid Codec Test & 1080p120 Benchmark ===\n");
 #ifdef __AVX2__
@@ -1924,6 +2194,8 @@ int main(void) {
     test_tile_mv_3d_parallax_35db(0U);
     test_tile_mv_3d_parallax_35db(ZCRUDP_ZCVID_EC_ALL);
     test_entropy_rate_quality();
+    test_m4_validation_and_early_skip_parity();
+    test_zcmv_stationary_min_len_and_truncation();
     printf("\n[BENCHMARK] 1920x1080 @ 120 Hz -> 360 Hz (budget 2.778 ms/frame @ 360 Hz):\n");
     bench_1080p120_format(ZCRUDP_ZCVID_FMT_NV12, "NV12", 0U);
     bench_1080p120_format(ZCRUDP_ZCVID_FMT_NV12, "NV12", ZCRUDP_ZCVID_EC_ALL);
