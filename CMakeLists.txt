@@ -65,8 +65,39 @@ elseif(_zcvid_simd_mode STREQUAL "NEON")
     set(ZCVID_SIMD_FLAGS "-mfpu=neon")
   endif()
 elseif(_zcvid_simd_mode STREQUAL "AUTO")
-  if(NOT MSVC AND _zcvid_is_x86_64)
+  set(_zcvid_host_has_avx2 FALSE)
+  if(NOT CMAKE_CROSSCOMPILING AND _zcvid_is_x86_64)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/proc/cpuinfo")
+      file(STRINGS "/proc/cpuinfo" _zcvid_avx2_lines REGEX "^flags[ \t]*:.*[ \t]avx2([ \t]|$)")
+      if(_zcvid_avx2_lines)
+        set(_zcvid_host_has_avx2 TRUE)
+      endif()
+    elseif(APPLE)
+      execute_process(COMMAND sysctl -n hw.optional.avx2_0 OUTPUT_VARIABLE _zcvid_mac_avx2 OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      if(_zcvid_mac_avx2 STREQUAL "1")
+        set(_zcvid_host_has_avx2 TRUE)
+      endif()
+    elseif(WIN32)
+      include(CheckCSourceRuns)
+      check_c_source_runs("
+        #include <intrin.h>
+        int main(void) {
+          int info[4] = {0};
+          __cpuid(info, 0);
+          if (info[0] < 7) return 1;
+          __cpuidex(info, 7, 0);
+          return (info[1] & (1 << 5)) ? 0 : 1;
+        }
+      " _zcvid_win_avx2)
+      if(_zcvid_win_avx2)
+        set(_zcvid_host_has_avx2 TRUE)
+      endif()
+    endif()
+  endif()
+  if(NOT MSVC AND _zcvid_host_has_avx2)
     set(ZCVID_SIMD_FLAGS "-mavx2")
+  elseif(_zcvid_is_x86_64)
+    message(STATUS "zcvid: host CPU lacks AVX2 (or cross-compiling) — building portable x86_64 (SSE2)")
   endif()
 else()
   message(FATAL_ERROR "Invalid ZCVID_SIMD='${ZCVID_SIMD}'. Expected AUTO, PORTABLE, AVX2, NEON, or SCALAR.")
