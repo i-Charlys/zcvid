@@ -218,7 +218,7 @@ static void bench_1080p120_format(zcrudp_zcvid_pixfmt_t fmt, const char *name, u
         }
         for (size_t p = 0; p < sink.count; p++) {
             const uint8_t *pd = sink.pkts + p * sink.mtu;
-            zcrudp_zcvid_pkt_hdr_t hdr;
+            zcrudp_zcvid_pkt_hdr_t hdr = {0};
             zcrudp_zcvid_pkt_hdr_read_le(pd, &hdr);
             size_t plane_off = (hdr.plane == 0) ? 0 : (hdr.plane * y_sz);
             size_t plane_len = (fmt == ZCRUDP_ZCVID_FMT_NV12 && hdr.plane == 1)

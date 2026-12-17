@@ -830,6 +830,9 @@ static void run_parallel_intra_mv_bench(void) {
     assert(src && prev && pred && enc_rec && dec_rec && bs);
     memset(pred, 128, npix);
 
+    zcvid_pim_workspace_t ws;
+    assert(zcvid_pim_workspace_init(&ws, (uint32_t)W, (uint32_t)H, 0U));
+
     /* 1. Parallel 2-Pass ZCRB Intra vs FLAT_128 HYBRID_ESR (4 Intra scenes) */
     printf("=== Parallel 2-Pass Harmonic Intra (ZCRB + RDO Gate) vs FLAT_128 (%dx%d, 0 mismatch) ===\n", W, H);
     const int use_scenes[4] = { 0, 1, 3, 4 };
@@ -847,9 +850,9 @@ static void run_parallel_intra_mv_bench(void) {
             bpp0[qi] = ((double)l0 * 8.0) / (double)npix;
             psnr0[qi] = compute_psnr(src, dec_rec, npix);
 
-            size_t l1 = zcvid_pim_encode_intra_rb(src, (uint32_t)W, (uint32_t)H, qps[qi],
-                                                  bs, bs_cap, enc_rec, NULL);
-            assert(l1 >= 13U && zcvid_pim_decode_intra_rb(bs, l1, (uint32_t)W, (uint32_t)H, dec_rec) == 0);
+            size_t l1 = zcvid_pim_encode_intra_rb_ws(src, (uint32_t)W, (uint32_t)H, qps[qi],
+                                                     bs, bs_cap, enc_rec, NULL, &ws);
+            assert(l1 >= 13U && zcvid_pim_decode_intra_rb_ws(bs, l1, (uint32_t)W, (uint32_t)H, dec_rec, &ws) == 0);
             assert(memcmp(enc_rec, dec_rec, npix) == 0);
             bpp1[qi] = ((double)l1 * 8.0) / (double)npix;
             psnr1[qi] = compute_psnr(src, dec_rec, npix);
@@ -885,9 +888,9 @@ static void run_parallel_intra_mv_bench(void) {
     double m_bpp[3][NUM_QPS], m_psnr[3][NUM_QPS];
     for (int mm = 0; mm < 3; ++mm) {
         for (int qi = 0; qi < NUM_QPS; ++qi) {
-            size_t len = zcvid_pim_encode_inter_mv((zcvid_pim_mv_mode_t)mm, src, prev, (uint32_t)W, (uint32_t)H,
-                                                   qps[qi], bs, bs_cap, NULL, enc_rec, NULL);
-            assert(len >= 32U && zcvid_pim_decode_inter_mv(bs, len, prev, (uint32_t)W, (uint32_t)H, dec_rec) == 0);
+            size_t len = zcvid_pim_encode_inter_mv_ws((zcvid_pim_mv_mode_t)mm, src, prev, (uint32_t)W, (uint32_t)H,
+                                                      qps[qi], bs, bs_cap, NULL, enc_rec, NULL, &ws);
+            assert(len >= 32U && zcvid_pim_decode_inter_mv_ws(bs, len, prev, (uint32_t)W, (uint32_t)H, dec_rec, &ws) == 0);
             assert(memcmp(enc_rec, dec_rec, npix) == 0);
             m_bpp[mm][qi] = ((double)len * 8.0) / (double)npix;
             m_psnr[mm][qi] = compute_psnr(src, dec_rec, npix);
@@ -899,6 +902,7 @@ static void run_parallel_intra_mv_bench(void) {
     printf("  Dragged UI Window      | Quadtree vs TILE32: BD-Rate = %+7.2f%% | BD-PSNR = %+6.2f dB\n", qbdr, qbdp);
     printf("  Dragged UI Window      | Weil-16  vs TILE32: BD-Rate = %+7.2f%% | BD-PSNR = %+6.2f dB\n\n", wbdr, wbdp);
 
+    zcvid_pim_workspace_destroy(&ws);
     free(src); free(prev); free(pred); free(enc_rec); free(dec_rec); free(bs);
 }
 

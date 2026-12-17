@@ -220,6 +220,10 @@ static inline void zcrudp_zcvid_decay_plane(uint8_t * ZCRUDP_RESTRICT canvas,
             p = _mm256_permute4x64_epi64(p, 0xD8);
             _mm_storeu_si128((__m128i *)(canvas + i), _mm256_castsi256_si128(p));
         }
+        for (; i < len; i++) {
+            canvas[i] = zcrudp_leaky_integrator_step(canvas[i], 0, 0, gamma_q8, neutral_y);
+        }
+        return;
     }
 #elif ZCVID_HAVE_NEON
     if (len >= 16U && zcvid_cpu_has_neon()) {
@@ -243,6 +247,10 @@ static inline void zcrudp_zcvid_decay_plane(uint8_t * ZCRUDP_RESTRICT canvas,
             int16x8_t r1 = vaddq_s16(v_neutral, sq1);
             vst1q_u8(canvas + i, vcombine_u8(vqmovun_s16(r0), vqmovun_s16(r1)));
         }
+        for (; i < len; i++) {
+            canvas[i] = zcrudp_leaky_integrator_step(canvas[i], 0, 0, gamma_q8, neutral_y);
+        }
+        return;
     }
 #endif
 

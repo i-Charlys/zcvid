@@ -630,8 +630,9 @@ static inline void zcvid_pim_gen_col_rec(zcvid_pim_weil_table_t *wt, uint8_t in_
         int idx = wt->ntrans[in_mask]++;
         if (idx < 64) {
             wt->trans[in_mask][idx].out_mask = out_mask;
-            wt->trans[in_mask][idx].nblks    = (uint8_t)nb;
-            for (int i = 0; i < nb; ++i) wt->trans[in_mask][idx].blks[i] = cur_blks[i];
+            int count = (nb > 4) ? 4 : (nb < 0 ? 0 : nb);
+            wt->trans[in_mask][idx].nblks    = (uint8_t)count;
+            for (int i = 0; i < count; ++i) wt->trans[in_mask][idx].blks[i] = cur_blks[i];
         }
         return;
     }
@@ -1815,6 +1816,367 @@ static inline int zcvid_pim_decode_inter_mv(const uint8_t *bs, size_t len, const
     int drc = zcvid_lh_decode_frame(bs + 16U + mv_bytes, len - 16U - mv_bytes,
                                     mc_pred, w, h, out_dec);
     free(mc_pred);
+    return drc;
+}
+
+static inline size_t zcvid_pim_encode_intra_rb_ws(const uint8_t *src, uint32_t w, uint32_t h, uint32_t qp,
+                                                  uint8_t *out_bs, size_t out_cap,
+                                                  uint8_t *out_rec, uint32_t *out_harm_used,
+                                                  zcvid_pim_workspace_t *ws) {
+    if (!src || !out_bs || out_cap < 16U ||
+        w == 0U || h == 0U || w > 65535U || h > 65535U ||
+        (w & 7U) != 0U || (h & 7U) != 0U || qp > 51U) return 0U;
+    if (!ws || w > ws->max_w || h > ws->max_h || !ws->buddy_pool) {
+        return zcvid_pim_encode_intra_rb(src, w, h, qp, out_bs, out_cap, out_rec, out_harm_used);
+    }
+
+    const size_t npix = (size_t)w * (size_t)h;
+    const uint32_t sbw = w >> 3;
+    const uint32_t sbh = h >> 3;
+    const size_t nz_bytes = (size_t)sbw * (size_t)sbh;
+
+    ZcBuddyRef rec_ref = zc_buddy_null();
+    ZcBuddyRef nz_ref = zc_buddy_null();
+    uint8_t *rec_buf = out_rec;
+    if (!rec_buf) {
+        rec_ref = zc_buddy_alloc(&ws->buddy, (uint32_t)npix);
+        if (zc_buddy_is_null(rec_ref)) {
+            return zcvid_pim_encode_intra_rb(src, w, h, qp, out_bs, out_cap, out_rec, out_harm_used);
+        }
+        rec_buf = ws->buddy.buf + rec_ref.off;
+    }
+    nz_ref = zc_buddy_alloc(&ws->buddy, (uint32_t)nz_bytes);
+    if (zc_buddy_is_null(nz_ref)) {
+        if (!zc_buddy_is_null(rec_ref)) zc_buddy_free(&ws->buddy, rec_ref);
+        ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+        return zcvid_pim_encode_intra_rb(src, w, h, qp, out_bs, out_cap, out_rec, out_harm_used);
+    }
+    uint8_t *nz_grid = ws->buddy.buf + nz_ref.off;
+    memset(nz_grid, 0, nz_bytes);
+
+    out_bs[0] = 'Z'; out_bs[1] = 'C'; out_bs[2] = 'R'; out_bs[3] = 'B';
+    out_bs[4] = (uint8_t)(w & 0xFFU); out_bs[5] = (uint8_t)(w >> 8);
+    out_bs[6] = (uint8_t)(h & 0xFFU); out_bs[7] = (uint8_t)(h >> 8);
+    out_bs[8] = (uint8_t)qp;
+    out_bs[9] = 1U;
+    out_bs[10] = 0U;
+    out_bs[11] = 0U;
+
+    zcvid_lh_step_lut_t step_lut;
+    zcvid_lh_step_lut_init(&step_lut, qp);
+    const double lambda = 0.85 * pow(2.0, ((double)qp - 12.0) / 3.0);
+    const uint64_t lambda_q8 = (uint64_t)llround(lambda * 256.0);
+
+    zcrudp_rc_enc_t rc;
+    zcrudp_rc_enc_init(&rc, out_bs + 12U, out_cap - 12U);
+    zcvid_pim_intra_model_t pm;
+    zcvid_pim_intra_model_init(&pm);
+
+    uint32_t harm_used = 0U;
+    uint8_t flat_blk[64];
+    memset(flat_blk, 128, sizeof(flat_blk));
+
+    for (uint32_t sby = 0U; sby < sbh; ++sby) {
+        for (uint32_t sbx = (sby & 1U); sbx < sbw; sbx += 2U) {
+            uint32_t bx = sbx * 8U, by = sby * 8U;
+            uint32_t left_nz = (sbx >= 2U) ? nz_grid[sby * sbw + sbx - 2U] : 0U;
+            uint32_t up_nz   = (sby > 0U && sbx + 1U < sbw) ? nz_grid[(sby - 1U) * sbw + sbx + 1U] : 0U;
+            uint32_t skip_ctx = left_nz + (up_nz << 1);
+            zcvid_pim_sb_cand_t c;
+            zcvid_pim_eval_sb_esr(&pm.lh, &step_lut, lambda_q8, src, flat_blk, w, bx, by, skip_ctx, &c);
+            nz_grid[sby * sbw + sbx] = zcvid_pim_emit_sb_esr(&rc, &pm.lh, &c, flat_blk, w, bx, by, skip_ctx, rec_buf);
+            if (rc.overflow) {
+                zc_buddy_free(&ws->buddy, nz_ref);
+                if (!zc_buddy_is_null(rec_ref)) zc_buddy_free(&ws->buddy, rec_ref);
+                ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                return 0U;
+            }
+        }
+    }
+
+    for (uint32_t sby = 0U; sby < sbh; ++sby) {
+        for (uint32_t sbx = ((sby ^ 1U) & 1U); sbx < sbw; sbx += 2U) {
+            uint32_t bx = sbx * 8U, by = sby * 8U;
+            uint32_t left_nz = (sbx > 0U) ? nz_grid[sby * sbw + sbx - 1U] : 0U;
+            uint32_t up_nz   = (sby > 0U) ? nz_grid[(sby - 1U) * sbw + sbx] : 0U;
+            uint32_t skip_ctx = left_nz + (up_nz << 1);
+
+            uint8_t harm_blk[64];
+            zcvid_pim_pred_4dir_harmonic_edge(rec_buf, w, h, bx, by, harm_blk);
+
+            zcvid_pim_sb_cand_t c_harm, c_flat;
+            zcvid_pim_eval_sb_esr(&pm.lh, &step_lut, lambda_q8, src, harm_blk, w, bx, by, skip_ctx, &c_harm);
+            zcvid_pim_eval_sb_esr(&pm.lh, &step_lut, lambda_q8, src, flat_blk, w, bx, by, skip_ctx, &c_flat);
+
+            uint64_t j_harm = c_harm.best_j + lambda_q8 * (uint64_t)zcvid_lh_cost_q8(&pm.harm_flag, 1U);
+            uint64_t j_flat = c_flat.best_j + lambda_q8 * (uint64_t)zcvid_lh_cost_q8(&pm.harm_flag, 0U);
+            uint32_t use_harm = (j_harm <= j_flat) ? 1U : 0U;
+
+            zcrudp_rc_enc_bit(&rc, &pm.harm_flag, use_harm);
+            if (use_harm) {
+                harm_used++;
+                nz_grid[sby * sbw + sbx] = zcvid_pim_emit_sb_esr(&rc, &pm.lh, &c_harm, harm_blk, w, bx, by, skip_ctx, rec_buf);
+            } else {
+                nz_grid[sby * sbw + sbx] = zcvid_pim_emit_sb_esr(&rc, &pm.lh, &c_flat, flat_blk, w, bx, by, skip_ctx, rec_buf);
+            }
+            if (rc.overflow) {
+                zc_buddy_free(&ws->buddy, nz_ref);
+                if (!zc_buddy_is_null(rec_ref)) zc_buddy_free(&ws->buddy, rec_ref);
+                ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                return 0U;
+            }
+        }
+    }
+
+    if (out_harm_used) *out_harm_used = harm_used;
+    zc_buddy_free(&ws->buddy, nz_ref);
+    if (!zc_buddy_is_null(rec_ref)) zc_buddy_free(&ws->buddy, rec_ref);
+    ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+
+    size_t body = zcrudp_rc_enc_finish(&rc);
+    if (rc.overflow) return 0U;
+    if (body == 0U) {
+        if (out_cap < 13U) return 0U;
+        out_bs[12] = 0U;
+        body = 1U;
+    }
+    return 12U + body;
+}
+
+static inline int zcvid_pim_decode_intra_rb_ws(const uint8_t *bs, size_t len,
+                                               uint32_t w, uint32_t h, uint8_t *out_dec,
+                                               zcvid_pim_workspace_t *ws) {
+    if (!bs || !out_dec ||
+        w == 0U || h == 0U || (w & 7U) != 0U || (h & 7U) != 0U) return -1;
+    if (!ws || w > ws->max_w || h > ws->max_h || !ws->buddy_pool) {
+        return zcvid_pim_decode_intra_rb(bs, len, w, h, out_dec);
+    }
+    if (zcvid_zcv_validate_zcrb(bs, len, w, h) != ZCVID_ZCV_OK) return -1;
+    uint32_t qp = (uint32_t)bs[8];
+    (void)qp;
+
+    const uint32_t sbw = w >> 3;
+    const uint32_t sbh = h >> 3;
+    const size_t nz_bytes = (size_t)sbw * (size_t)sbh;
+    ZcBuddyRef nz_ref = zc_buddy_alloc(&ws->buddy, (uint32_t)nz_bytes);
+    if (zc_buddy_is_null(nz_ref)) {
+        return zcvid_pim_decode_intra_rb(bs, len, w, h, out_dec);
+    }
+    uint8_t *nz_grid = ws->buddy.buf + nz_ref.off;
+    memset(nz_grid, 0, nz_bytes);
+
+    zcvid_lh_step_lut_t step_lut;
+    zcvid_lh_step_lut_init(&step_lut, qp);
+
+    zcrudp_rc_dec_t dc;
+    zcrudp_rc_dec_init(&dc, bs + 12U, len - 12U);
+    zcvid_pim_intra_model_t pm;
+    zcvid_pim_intra_model_init(&pm);
+
+    uint8_t flat_blk[64];
+    memset(flat_blk, 128, sizeof(flat_blk));
+
+    for (uint32_t sby = 0U; sby < sbh; ++sby) {
+        for (uint32_t sbx = (sby & 1U); sbx < sbw; sbx += 2U) {
+            uint32_t bx = sbx * 8U, by = sby * 8U;
+            uint32_t left_nz = (sbx >= 2U) ? nz_grid[sby * sbw + sbx - 2U] : 0U;
+            uint32_t up_nz   = (sby > 0U && sbx + 1U < sbw) ? nz_grid[(sby - 1U) * sbw + sbx + 1U] : 0U;
+            uint32_t skip_ctx = left_nz + (up_nz << 1);
+            if (zcvid_pim_decode_sb_esr(&dc, &pm.lh, &step_lut, flat_blk, w, bx, by, skip_ctx,
+                                        out_dec, &nz_grid[sby * sbw + sbx]) != 0) {
+                zc_buddy_free(&ws->buddy, nz_ref);
+                ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                return -1;
+            }
+        }
+    }
+
+    for (uint32_t sby = 0U; sby < sbh; ++sby) {
+        for (uint32_t sbx = ((sby ^ 1U) & 1U); sbx < sbw; sbx += 2U) {
+            uint32_t bx = sbx * 8U, by = sby * 8U;
+            uint32_t left_nz = (sbx > 0U) ? nz_grid[sby * sbw + sbx - 1U] : 0U;
+            uint32_t up_nz   = (sby > 0U) ? nz_grid[(sby - 1U) * sbw + sbx] : 0U;
+            uint32_t skip_ctx = left_nz + (up_nz << 1);
+            uint32_t use_harm = zcrudp_rc_dec_bit(&dc, &pm.harm_flag);
+            uint8_t harm_blk[64];
+            const uint8_t *pblk = flat_blk;
+            if (use_harm) {
+                zcvid_pim_pred_4dir_harmonic_edge(out_dec, w, h, bx, by, harm_blk);
+                pblk = harm_blk;
+            }
+            if (zcvid_pim_decode_sb_esr(&dc, &pm.lh, &step_lut, pblk, w, bx, by, skip_ctx,
+                                        out_dec, &nz_grid[sby * sbw + sbx]) != 0) {
+                zc_buddy_free(&ws->buddy, nz_ref);
+                ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                return -1;
+            }
+        }
+    }
+
+    zc_buddy_free(&ws->buddy, nz_ref);
+    ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+    return 0;
+}
+
+static inline int zcvid_pim_decode_inter_mv_ws(const uint8_t *bs, size_t len,
+                                               const uint8_t *prev,
+                                               uint32_t w, uint32_t h, uint8_t *out_dec,
+                                               zcvid_pim_workspace_t *ws) {
+    if (!bs || !prev || !out_dec ||
+        w == 0U || h == 0U || (w & 31U) != 0U || (h & 31U) != 0U) return -1;
+    if (!ws || w > ws->max_w || h > ws->max_h || !ws->buddy_pool) {
+        return zcvid_pim_decode_inter_mv(bs, len, prev, w, h, out_dec);
+    }
+    if (zcvid_zcv_validate_zcmv(bs, len, w, h) != ZCVID_ZCV_OK) return -1;
+    uint32_t qp = (uint32_t)bs[8];
+    uint32_t mv_mode = (uint32_t)bs[9];
+    uint32_t mv_bytes = (uint32_t)bs[12] | ((uint32_t)bs[13] << 8)
+                      | ((uint32_t)bs[14] << 16) | ((uint32_t)bs[15] << 24);
+    (void)qp;
+
+    const int TX = (int)(w >> 5);
+    const int TY = (int)(h >> 5);
+    const size_t npix = (size_t)w * (size_t)h;
+    ZcBuddyRef mc_ref = zc_buddy_alloc(&ws->buddy, (uint32_t)npix);
+    if (zc_buddy_is_null(mc_ref)) {
+        return zcvid_pim_decode_inter_mv(bs, len, prev, w, h, out_dec);
+    }
+    uint8_t *mc_pred = ws->buddy.buf + mc_ref.off;
+
+    zcrudp_rc_dec_t dc;
+    zcrudp_rc_dec_init(&dc, bs + 16U, (size_t)mv_bytes);
+    zcvid_pim_mv_model_t mm;
+    zcvid_pim_mv_model_init(&mm);
+
+    zcvid_pim_mv_t prev_tile_mv = { 0, 0 };
+
+    for (int ty = 0; ty < TY; ++ty) {
+        for (int tx = 0; tx < TX; ++tx) {
+            zcvid_pim_mv_t pool[8];
+            if (mv_mode == (uint32_t)ZCVID_PIM_MV_TILE32) {
+                int16_t dx = 0, dy = 0;
+                if (!zcvid_pim_dec_mv_comp(&dc, &mm, &dx) || !zcvid_pim_dec_mv_comp(&dc, &mm, &dy)) {
+                    zc_buddy_free(&ws->buddy, mc_ref);
+                    ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                    return -1;
+                }
+                pool[0] = (zcvid_pim_mv_t){ (int16_t)(prev_tile_mv.x + dx), (int16_t)(prev_tile_mv.y + dy) };
+                zcvid_pim_part_blk_t b32 = { 0U, 0U, 4U, 4U, 0U };
+                zcvid_pim_render_mc_tile(prev, (int)w, (int)h, tx, ty, pool, &b32, 1, mc_pred);
+                prev_tile_mv = pool[0];
+                continue;
+            }
+            uint32_t km1 = 0U;
+            for (int b = 0; b < 3; ++b) km1 |= (zcrudp_rc_dec_bit(&dc, &mm.k_bit[b]) << b);
+            int K = (int)(km1 + 1U);
+            if (K < 1 || K > 8) {
+                zc_buddy_free(&ws->buddy, mc_ref);
+                ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                return -1;
+            }
+            zcvid_pim_mv_t pred_mv = prev_tile_mv;
+            for (int u = 0; u < K; ++u) {
+                int16_t dx = 0, dy = 0;
+                if (!zcvid_pim_dec_mv_comp(&dc, &mm, &dx) || !zcvid_pim_dec_mv_comp(&dc, &mm, &dy)) {
+                    zc_buddy_free(&ws->buddy, mc_ref);
+                    ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                    return -1;
+                }
+                pool[u] = (zcvid_pim_mv_t){ (int16_t)(pred_mv.x + dx), (int16_t)(pred_mv.y + dy) };
+                pred_mv = pool[u];
+            }
+            prev_tile_mv = pool[0];
+
+            zcvid_pim_part_blk_t blks[16];
+            int nblks = 0;
+            uint32_t split32 = zcrudp_rc_dec_bit(&dc, &mm.split_flag);
+            if (!split32) {
+                uint8_t idx = zcvid_pim_dec_idx(&dc, &mm, K);
+                if (idx >= K) {
+                    zc_buddy_free(&ws->buddy, mc_ref);
+                    ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                    return -1;
+                }
+                blks[0] = (zcvid_pim_part_blk_t){ 0U, 0U, 4U, 4U, idx };
+                nblks = 1;
+            } else if (mv_mode == (uint32_t)ZCVID_PIM_MV_QUADTREE) {
+                for (int q = 0; q < 4; ++q) {
+                    int qc = (q & 1) * 2, qr = (q >> 1) * 2;
+                    uint32_t s16 = zcrudp_rc_dec_bit(&dc, &mm.split_flag);
+                    if (!s16) {
+                        uint8_t idx = zcvid_pim_dec_idx(&dc, &mm, K);
+                        if (idx >= K) {
+                            zc_buddy_free(&ws->buddy, mc_ref);
+                            ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                            return -1;
+                        }
+                        blks[nblks++] = (zcvid_pim_part_blk_t){ (uint8_t)qc, (uint8_t)qr, 2U, 2U, idx };
+                    } else {
+                        for (int s = 0; s < 4; ++s) {
+                            int sc = qc + (s & 1), sr = qr + (s >> 1);
+                            uint8_t idx = zcvid_pim_dec_idx(&dc, &mm, K);
+                            if (idx >= K) {
+                                zc_buddy_free(&ws->buddy, mc_ref);
+                                ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                                return -1;
+                            }
+                            blks[nblks++] = (zcvid_pim_part_blk_t){ (uint8_t)sc, (uint8_t)sr, 1U, 1U, idx };
+                        }
+                    }
+                }
+            } else {
+                uint16_t cov = 0U;
+                while (cov != 0xFFFFU) {
+                    if (nblks >= 16) {
+                        zc_buddy_free(&ws->buddy, mc_ref);
+                        ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                        return -1;
+                    }
+                    int c = 0, r = 0;
+                    bool found = false;
+                    for (c = 0; c < 4 && !found; ++c) {
+                        for (r = 0; r < 4; ++r) {
+                            if (!(cov & (1U << (r * 4 + c)))) { found = true; break; }
+                        }
+                        if (found) break;
+                    }
+                    uint32_t sh0 = zcrudp_rc_dec_bit(&dc, &mm.shape_bit[0]);
+                    uint32_t sh1 = zcrudp_rc_dec_bit(&dc, &mm.shape_bit[1]);
+                    uint32_t sh = sh0 | (sh1 << 1);
+                    uint8_t idx = zcvid_pim_dec_idx(&dc, &mm, (int)K);
+                    if (idx >= K) {
+                        zc_buddy_free(&ws->buddy, mc_ref);
+                        ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                        return -1;
+                    }
+                    int wc = (sh >= 2U) ? 2 : 1;
+                    int hc = (sh & 1U)  ? 2 : 1;
+                    if (c + wc > 4 || r + hc > 4) {
+                        zc_buddy_free(&ws->buddy, mc_ref);
+                        ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                        return -1;
+                    }
+                    uint16_t rmask = 0U;
+                    for (int dc0 = 0; dc0 < wc; ++dc0)
+                        for (int dr0 = 0; dr0 < hc; ++dr0)
+                            rmask |= (uint16_t)(1U << ((r + dr0) * 4 + (c + dc0)));
+                    if ((cov & rmask) != 0U) {
+                        zc_buddy_free(&ws->buddy, mc_ref);
+                        ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
+                        return -1;
+                    }
+                    cov |= rmask;
+                    blks[nblks++] = (zcvid_pim_part_blk_t){ (uint8_t)c, (uint8_t)r, (uint8_t)wc, (uint8_t)hc, idx };
+                }
+            }
+            zcvid_pim_render_mc_tile(prev, (int)w, (int)h, tx, ty, pool, blks, nblks, mc_pred);
+        }
+    }
+
+    int drc = zcvid_lh_decode_frame(bs + 16U + mv_bytes, len - 16U - mv_bytes,
+                                    mc_pred, w, h, out_dec);
+    zc_buddy_free(&ws->buddy, mc_ref);
+    ws->buddy_coalesced_ok = zc_buddy_verify_fully_coalesced(&ws->buddy);
     return drc;
 }
 

@@ -18,13 +18,45 @@
 #include <string.h>
 #include <math.h>
 
+#if !defined(__STDC_NO_ATOMICS__)
+#include <stdatomic.h>
+#define ZCVID_TS_HAVE_ATOMICS 1
+#else
+#define ZCVID_TS_HAVE_ATOMICS 0
+#endif
+
+static inline void zc_ts_cpu_relax(void) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if defined(_MSC_VER)
+    YieldProcessor();
+#else
+    __asm__ volatile("pause" ::: "memory");
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER)
+    __yield();
+#else
+    __asm__ volatile("yield" ::: "memory");
+#endif
+#endif
+}
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+static inline size_t zc_ts_online_cpus(void) {
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return (n > 0) ? (size_t)n : 1u;
+}
 #else
 #include <pthread.h>
+#include <unistd.h>
+static inline size_t zc_ts_online_cpus(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return (n > 0) ? (size_t)n : 1u;
+}
 #endif
 
 #ifdef __cplusplus
@@ -370,8 +402,22 @@ struct zc_ts_pool_s {
     int stop;
     size_t epoch;
     size_t done_count;
+#if ZCVID_TS_HAVE_ATOMICS
+    _Alignas(64) atomic_size_t a_epoch;
+    _Alignas(64) atomic_size_t a_done;
+    _Alignas(64) atomic_size_t a_sleeping;
+    _Alignas(64) atomic_int a_stop;
+#endif
     zc_ts_job_t job;
     zc_ts_worker_arg_t args[ZCVID_TS_MAX_THREADS];
+    /* Reusable per-pool scratch buffers to avoid per-solve malloc/free */
+    uint8_t *scratch_mode_next;
+    zc_ts_ctx_t *scratch_ctx_used;
+    size_t *scratch_dirty_a;
+    size_t *scratch_dirty_b;
+    uint32_t *scratch_seen_gen;
+    size_t scratch_cap;
+    uint32_t gen_counter;
 #if defined(_WIN32)
     HANDLE threads[ZCVID_TS_MAX_THREADS];
     CRITICAL_SECTION mu;
@@ -387,16 +433,31 @@ struct zc_ts_pool_s {
 
 static inline void zc_ts_exec_slice(const zc_ts_job_t *job, size_t start, size_t end) {
     size_t bw = job->bw;
-    for (size_t i = start; i < end; ++i) {
-        size_t v = job->is_round0 ? i : job->dirty_list[i];
-        size_t y = v / bw;
-        size_t x = v % bw;
-        zc_ts_ctx_t ctx = job->is_round0
-            ? (job->ctx_init ? zc_ts_read_ctx(job->ctx_init, bw, x, y) : (zc_ts_ctx_t){0u, 0u, 0u, 1u})
-            : zc_ts_read_ctx(job->mode_cur, bw, x, y);
-        job->mode_next[v] = zc_ts_eval_block(
-            job->energies + v * ZCVID_TS_MODES, job->coupling, ctx, x, y);
-        job->ctx_used[v] = ctx;
+    if (job->is_round0) {
+        size_t y = start / bw;
+        size_t x = start % bw;
+        for (size_t i = start; i < end; ++i) {
+            zc_ts_ctx_t ctx = job->ctx_init
+                ? zc_ts_read_ctx(job->ctx_init, bw, x, y)
+                : (zc_ts_ctx_t){0u, 0u, 0u, 1u};
+            job->mode_next[i] = zc_ts_eval_block(
+                job->energies + i * ZCVID_TS_MODES, job->coupling, ctx, x, y);
+            job->ctx_used[i] = ctx;
+            if (++x == bw) {
+                x = 0u;
+                ++y;
+            }
+        }
+    } else {
+        for (size_t i = start; i < end; ++i) {
+            size_t v = job->dirty_list[i];
+            size_t y = v / bw;
+            size_t x = v % bw;
+            zc_ts_ctx_t ctx = zc_ts_read_ctx(job->mode_cur, bw, x, y);
+            job->mode_next[v] = zc_ts_eval_block(
+                job->energies + v * ZCVID_TS_MODES, job->coupling, ctx, x, y);
+            job->ctx_used[v] = ctx;
+        }
     }
 }
 
@@ -410,6 +471,51 @@ static void *zc_ts_worker_proc(void *raw) {
     size_t tid = arg->tid;
     size_t seen = 0u;
     for (;;) {
+#if ZCVID_TS_HAVE_ATOMICS
+        int do_stop = 0;
+        for (unsigned spin = 0u; spin < 512u; ++spin) {
+            if (atomic_load_explicit(&p->a_stop, memory_order_acquire)) {
+                do_stop = 1;
+                break;
+            }
+            if (atomic_load_explicit(&p->a_epoch, memory_order_acquire) != seen) {
+                break;
+            }
+            zc_ts_cpu_relax();
+        }
+        if (!do_stop && atomic_load_explicit(&p->a_epoch, memory_order_acquire) == seen) {
+#if defined(_WIN32)
+            EnterCriticalSection(&p->mu);
+            atomic_fetch_add_explicit(&p->a_sleeping, 1u, memory_order_acq_rel);
+            while (!atomic_load_explicit(&p->a_stop, memory_order_acquire) &&
+                   atomic_load_explicit(&p->a_epoch, memory_order_acquire) == seen) {
+                SleepConditionVariableCS(&p->cv_work, &p->mu, INFINITE);
+            }
+            atomic_fetch_sub_explicit(&p->a_sleeping, 1u, memory_order_acq_rel);
+            do_stop = atomic_load_explicit(&p->a_stop, memory_order_acquire);
+            LeaveCriticalSection(&p->mu);
+#else
+            pthread_mutex_lock(&p->mu);
+            atomic_fetch_add_explicit(&p->a_sleeping, 1u, memory_order_acq_rel);
+            while (!atomic_load_explicit(&p->a_stop, memory_order_acquire) &&
+                   atomic_load_explicit(&p->a_epoch, memory_order_acquire) == seen) {
+                pthread_cond_wait(&p->cv_work, &p->mu);
+            }
+            atomic_fetch_sub_explicit(&p->a_sleeping, 1u, memory_order_acq_rel);
+            do_stop = atomic_load_explicit(&p->a_stop, memory_order_acquire);
+            pthread_mutex_unlock(&p->mu);
+#endif
+        }
+        if (do_stop) break;
+        seen = atomic_load_explicit(&p->a_epoch, memory_order_acquire);
+        zc_ts_job_t job = p->job;
+        size_t nt = p->nthreads;
+        size_t total = job.n_items;
+        size_t start = (total * tid) / nt;
+        size_t end   = (total * (tid + 1u)) / nt;
+        if (start < end) zc_ts_exec_slice(&job, start, end);
+        atomic_fetch_add_explicit(&p->a_done, 1u, memory_order_acq_rel);
+#else
 #if defined(_WIN32)
         EnterCriticalSection(&p->mu);
         while (!p->stop && p->epoch == seen) {
@@ -446,6 +552,7 @@ static void *zc_ts_worker_proc(void *raw) {
         if (p->done_count == nt) pthread_cond_broadcast(&p->cv_done);
         pthread_mutex_unlock(&p->mu);
 #endif
+#endif /* ZCVID_TS_HAVE_ATOMICS */
     }
 #if defined(_WIN32)
     return 0;
@@ -458,8 +565,16 @@ static inline bool zcvid_ts_pool_init(zcvid_ts_pool_t *p, size_t nthreads) {
     if (!p) return false;
     memset(p, 0, sizeof(*p));
     if (nthreads < 1u) nthreads = 1u;
+    size_t hw = zc_ts_online_cpus();
+    if (hw > 0u && nthreads > hw) nthreads = hw;
     if (nthreads > ZCVID_TS_MAX_THREADS) nthreads = ZCVID_TS_MAX_THREADS;
     p->nthreads = nthreads;
+#if ZCVID_TS_HAVE_ATOMICS
+    atomic_init(&p->a_epoch, 0u);
+    atomic_init(&p->a_done, 0u);
+    atomic_init(&p->a_sleeping, 0u);
+    atomic_init(&p->a_stop, 0);
+#endif
     if (nthreads == 1u) return true;
 #if defined(_WIN32)
     InitializeCriticalSection(&p->mu);
@@ -489,6 +604,9 @@ static inline bool zcvid_ts_pool_init(zcvid_ts_pool_t *p, size_t nthreads) {
         p->threads[t] = CreateThread(NULL, 0, zc_ts_worker_proc, &p->args[t], 0, NULL);
         if (!p->threads[t]) {
             if (t > 0u) {
+#if ZCVID_TS_HAVE_ATOMICS
+                atomic_store_explicit(&p->a_stop, 1, memory_order_release);
+#endif
                 EnterCriticalSection(&p->mu);
                 p->stop = 1;
                 WakeAllConditionVariable(&p->cv_work);
@@ -506,6 +624,9 @@ static inline bool zcvid_ts_pool_init(zcvid_ts_pool_t *p, size_t nthreads) {
 #else
         if (pthread_create(&p->threads[t], NULL, zc_ts_worker_proc, &p->args[t]) != 0) {
             if (t > 0u) {
+#if ZCVID_TS_HAVE_ATOMICS
+                atomic_store_explicit(&p->a_stop, 1, memory_order_release);
+#endif
                 pthread_mutex_lock(&p->mu);
                 p->stop = 1;
                 pthread_cond_broadcast(&p->cv_work);
@@ -526,39 +647,75 @@ static inline bool zcvid_ts_pool_init(zcvid_ts_pool_t *p, size_t nthreads) {
 }
 
 static inline void zcvid_ts_pool_destroy(zcvid_ts_pool_t *p) {
-    if (!p || p->nthreads <= 1u) return;
-#if defined(_WIN32)
-    EnterCriticalSection(&p->mu);
-    p->stop = 1;
-    WakeAllConditionVariable(&p->cv_work);
-    LeaveCriticalSection(&p->mu);
-    for (size_t t = 0u; t < p->nthreads; ++t) {
-        if (p->threads[t]) {
-            WaitForSingleObject(p->threads[t], INFINITE);
-            CloseHandle(p->threads[t]);
-        }
-    }
-    DeleteCriticalSection(&p->mu);
-#else
-    pthread_mutex_lock(&p->mu);
-    p->stop = 1;
-    pthread_cond_broadcast(&p->cv_work);
-    pthread_mutex_unlock(&p->mu);
-    for (size_t t = 0u; t < p->nthreads; ++t) {
-        pthread_join(p->threads[t], NULL);
-    }
-    pthread_mutex_destroy(&p->mu);
-    pthread_cond_destroy(&p->cv_work);
-    pthread_cond_destroy(&p->cv_done);
+    if (!p) return;
+    if (p->nthreads > 1u) {
+#if ZCVID_TS_HAVE_ATOMICS
+        atomic_store_explicit(&p->a_stop, 1, memory_order_release);
 #endif
+#if defined(_WIN32)
+        EnterCriticalSection(&p->mu);
+        p->stop = 1;
+        WakeAllConditionVariable(&p->cv_work);
+        LeaveCriticalSection(&p->mu);
+        for (size_t t = 0u; t < p->nthreads; ++t) {
+            if (p->threads[t]) {
+                WaitForSingleObject(p->threads[t], INFINITE);
+                CloseHandle(p->threads[t]);
+            }
+        }
+        DeleteCriticalSection(&p->mu);
+#else
+        pthread_mutex_lock(&p->mu);
+        p->stop = 1;
+        pthread_cond_broadcast(&p->cv_work);
+        pthread_mutex_unlock(&p->mu);
+        for (size_t t = 0u; t < p->nthreads; ++t) {
+            pthread_join(p->threads[t], NULL);
+        }
+        pthread_mutex_destroy(&p->mu);
+        pthread_cond_destroy(&p->cv_work);
+        pthread_cond_destroy(&p->cv_done);
+#endif
+    }
+    free(p->scratch_mode_next);
+    free(p->scratch_ctx_used);
+    free(p->scratch_dirty_a);
+    free(p->scratch_dirty_b);
+    free(p->scratch_seen_gen);
+    p->scratch_mode_next = NULL;
+    p->scratch_ctx_used = NULL;
+    p->scratch_dirty_a = NULL;
+    p->scratch_dirty_b = NULL;
+    p->scratch_seen_gen = NULL;
+    p->scratch_cap = 0u;
     p->nthreads = 0u;
 }
 
 static inline void zc_ts_pool_run(zcvid_ts_pool_t *p, const zc_ts_job_t *job) {
-    if (!p || p->nthreads <= 1u || job->n_items < 256u) {
+    if (!p || p->nthreads <= 1u || job->n_items < 4096u) {
         zc_ts_exec_slice(job, 0u, job->n_items);
         return;
     }
+#if ZCVID_TS_HAVE_ATOMICS
+    p->job = *job;
+    atomic_store_explicit(&p->a_done, 0u, memory_order_relaxed);
+    size_t next_ep = atomic_load_explicit(&p->a_epoch, memory_order_relaxed) + 1u;
+    atomic_store_explicit(&p->a_epoch, next_ep, memory_order_release);
+    if (atomic_load_explicit(&p->a_sleeping, memory_order_acquire) > 0u) {
+#if defined(_WIN32)
+        EnterCriticalSection(&p->mu);
+        WakeAllConditionVariable(&p->cv_work);
+        LeaveCriticalSection(&p->mu);
+#else
+        pthread_mutex_lock(&p->mu);
+        pthread_cond_broadcast(&p->cv_work);
+        pthread_mutex_unlock(&p->mu);
+#endif
+    }
+    while (atomic_load_explicit(&p->a_done, memory_order_acquire) < p->nthreads) {
+        zc_ts_cpu_relax();
+    }
+#else
 #if defined(_WIN32)
     EnterCriticalSection(&p->mu);
     p->job = *job;
@@ -580,6 +737,31 @@ static inline void zc_ts_pool_run(zcvid_ts_pool_t *p, const zc_ts_job_t *job) {
     }
     pthread_mutex_unlock(&p->mu);
 #endif
+#endif /* ZCVID_TS_HAVE_ATOMICS */
+}
+
+static inline bool zc_ts_pool_ensure_scratch(zcvid_ts_pool_t *pool, size_t n) {
+    if (pool->scratch_cap >= n) return true;
+    uint8_t *mn = (uint8_t *)realloc(pool->scratch_mode_next, n * sizeof(uint8_t));
+    if (!mn) return false;
+    pool->scratch_mode_next = mn;
+    zc_ts_ctx_t *cu = (zc_ts_ctx_t *)realloc(pool->scratch_ctx_used, n * sizeof(zc_ts_ctx_t));
+    if (!cu) return false;
+    pool->scratch_ctx_used = cu;
+    size_t *da = (size_t *)realloc(pool->scratch_dirty_a, n * sizeof(size_t));
+    if (!da) return false;
+    pool->scratch_dirty_a = da;
+    size_t *db = (size_t *)realloc(pool->scratch_dirty_b, n * sizeof(size_t));
+    if (!db) return false;
+    pool->scratch_dirty_b = db;
+    uint32_t *sg = (uint32_t *)realloc(pool->scratch_seen_gen, n * sizeof(uint32_t));
+    if (!sg) return false;
+    if (n > pool->scratch_cap) {
+        memset(sg + pool->scratch_cap, 0, (n - pool->scratch_cap) * sizeof(uint32_t));
+    }
+    pool->scratch_seen_gen = sg;
+    pool->scratch_cap = n;
+    return true;
 }
 
 static inline bool zcvid_ts_rdo_spec_solve(
@@ -595,14 +777,42 @@ static inline bool zcvid_ts_rdo_spec_solve(
     if (bw > SIZE_MAX / bh) return false;
     size_t n = bw * bh;
     if (n > SIZE_MAX / sizeof(zc_ts_ctx_t) || n > SIZE_MAX / sizeof(size_t)) return false;
-    uint8_t *mode_next = (uint8_t *)malloc(n * sizeof(uint8_t));
-    zc_ts_ctx_t *ctx_used = (zc_ts_ctx_t *)malloc(n * sizeof(zc_ts_ctx_t));
-    size_t *dirty = (size_t *)malloc(n * sizeof(size_t));
-    if (!mode_next || !ctx_used || !dirty) {
-        free(mode_next);
-        free(ctx_used);
-        free(dirty);
-        return false;
+
+    uint8_t *mode_next = NULL;
+    zc_ts_ctx_t *ctx_used = NULL;
+    size_t *dirty = NULL;
+    size_t *next_dirty = NULL;
+    uint32_t *seen_gen = NULL;
+    bool own_bufs = false;
+    uint32_t gen = 1u;
+
+    if (pool) {
+        if (!zc_ts_pool_ensure_scratch(pool, n)) return false;
+        mode_next = pool->scratch_mode_next;
+        ctx_used = pool->scratch_ctx_used;
+        dirty = pool->scratch_dirty_a;
+        next_dirty = pool->scratch_dirty_b;
+        seen_gen = pool->scratch_seen_gen;
+        gen = ++pool->gen_counter;
+        if (gen == 0u) {
+            memset(seen_gen, 0, n * sizeof(uint32_t));
+            gen = ++pool->gen_counter;
+        }
+    } else {
+        own_bufs = true;
+        mode_next = (uint8_t *)malloc(n * sizeof(uint8_t));
+        ctx_used = (zc_ts_ctx_t *)malloc(n * sizeof(zc_ts_ctx_t));
+        dirty = (size_t *)malloc(n * sizeof(size_t));
+        next_dirty = (size_t *)malloc(n * sizeof(size_t));
+        seen_gen = (uint32_t *)calloc(n, sizeof(uint32_t));
+        if (!mode_next || !ctx_used || !dirty || !next_dirty || !seen_gen) {
+            free(mode_next);
+            free(ctx_used);
+            free(dirty);
+            free(next_dirty);
+            free(seen_gen);
+            return false;
+        }
     }
 
     /* Round 0: full speculative evaluation using predicted causal contexts */
@@ -625,21 +835,21 @@ static inline bool zcvid_ts_rdo_spec_solve(
     size_t rollbacks = 0u;
     size_t max_rounds = bw + bh + 2u;
 
-    for (; rounds < max_rounds; ) {
-        /* Local Dependency Analysis: inspect only 1-hop causal star (L, T, TL) */
-        size_t ndirty = 0u;
-        for (size_t y = 0; y < bh; ++y) {
-            for (size_t x = 0; x < bw; ++x) {
-                size_t v = y * bw + x;
-                zc_ts_ctx_t actual = zc_ts_read_ctx(out_modes, bw, x, y);
-                zc_ts_ctx_t prev   = ctx_used[v];
-                if (actual.left != prev.left || actual.top != prev.top || actual.tl != prev.tl) {
-                    dirty[ndirty++] = v;
-                }
+    /* Initial 1-hop dependency scan after Round 0 */
+    size_t ndirty = 0u;
+    for (size_t y = 0u; y < bh; ++y) {
+        size_t row_off = y * bw;
+        for (size_t x = 0u; x < bw; ++x) {
+            size_t v = row_off + x;
+            zc_ts_ctx_t actual = zc_ts_read_ctx(out_modes, bw, x, y);
+            zc_ts_ctx_t prev   = ctx_used[v];
+            if (actual.left != prev.left || actual.top != prev.top || actual.tl != prev.tl) {
+                dirty[ndirty++] = v;
             }
         }
-        if (ndirty == 0u) break;
+    }
 
+    while (ndirty > 0u && rounds < max_rounds) {
         /* Selective Rollback on dirty subset only */
         zc_ts_job_t job;
         job.bw = bw;
@@ -655,13 +865,77 @@ static inline bool zcvid_ts_rdo_spec_solve(
         job.is_round0 = 0;
         zc_ts_pool_run(pool, &job);
 
-        for (size_t i = 0; i < ndirty; ++i) {
+        size_t nchanged = 0u;
+        for (size_t i = 0u; i < ndirty; ++i) {
             size_t v = dirty[i];
-            out_modes[v] = mode_next[v];
+            uint8_t nm = mode_next[v];
+            if (nm != out_modes[v]) {
+                out_modes[v] = nm;
+                dirty[nchanged++] = v;
+            }
         }
+
         rounds++;
         evals += ndirty;
         rollbacks += ndirty;
+        if (nchanged == 0u || rounds >= max_rounds) {
+            ndirty = 0u;
+            break;
+        }
+
+        /* Propagate only to 1-hop causal children (R, B, BR) of changed blocks */
+        gen++;
+        if (gen == 0u) {
+            memset(seen_gen, 0, n * sizeof(uint32_t));
+            gen = 1u;
+        }
+        size_t nnext = 0u;
+        for (size_t i = 0u; i < nchanged; ++i) {
+            size_t v = dirty[i];
+            size_t y = v / bw;
+            size_t x = v % bw;
+            if (x + 1u < bw) {
+                size_t w = v + 1u;
+                if (seen_gen[w] != gen) {
+                    seen_gen[w] = gen;
+                    zc_ts_ctx_t actual = zc_ts_read_ctx(out_modes, bw, x + 1u, y);
+                    zc_ts_ctx_t prev   = ctx_used[w];
+                    if (actual.left != prev.left || actual.top != prev.top || actual.tl != prev.tl) {
+                        next_dirty[nnext++] = w;
+                    }
+                }
+            }
+            if (y + 1u < bh) {
+                size_t w = v + bw;
+                if (seen_gen[w] != gen) {
+                    seen_gen[w] = gen;
+                    zc_ts_ctx_t actual = zc_ts_read_ctx(out_modes, bw, x, y + 1u);
+                    zc_ts_ctx_t prev   = ctx_used[w];
+                    if (actual.left != prev.left || actual.top != prev.top || actual.tl != prev.tl) {
+                        next_dirty[nnext++] = w;
+                    }
+                }
+            }
+            if (x + 1u < bw && y + 1u < bh) {
+                size_t w = v + bw + 1u;
+                if (seen_gen[w] != gen) {
+                    seen_gen[w] = gen;
+                    zc_ts_ctx_t actual = zc_ts_read_ctx(out_modes, bw, x + 1u, y + 1u);
+                    zc_ts_ctx_t prev   = ctx_used[w];
+                    if (actual.left != prev.left || actual.top != prev.top || actual.tl != prev.tl) {
+                        next_dirty[nnext++] = w;
+                    }
+                }
+            }
+        }
+        size_t *tmp = dirty;
+        dirty = next_dirty;
+        next_dirty = tmp;
+        ndirty = nnext;
+    }
+
+    if (pool) {
+        pool->gen_counter = gen;
     }
 
     if (out_stats) {
@@ -671,9 +945,13 @@ static inline bool zcvid_ts_rdo_spec_solve(
         out_stats->spec_hit_rate = (n > 0u) ? ((double)n / (double)evals) : 1.0;
     }
 
-    free(mode_next);
-    free(ctx_used);
-    free(dirty);
+    if (own_bufs) {
+        free(mode_next);
+        free(ctx_used);
+        free(dirty);
+        free(next_dirty);
+        free(seen_gen);
+    }
     return true;
 }
 
