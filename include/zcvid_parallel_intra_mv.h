@@ -785,7 +785,7 @@ static inline uint32_t zcvid_pim_mv_idx_cost_bits(zcvid_pim_mv_t mv, zcvid_pim_m
     return 8U;
 }
 
-static inline void zcvid_pim_solve_tile_quadtree(const uint32_t cell_sse[16][8], int K,
+static inline void zcvid_pim_solve_tile_quadtree(uint32_t cell_sse[16][8], int K,
                                                  const zcvid_pim_mv_t *pool, zcvid_pim_mv_t tile_mv,
                                                  double lambda, zcvid_pim_part_blk_t out_blks[16],
                                                  int *out_nblks) {
@@ -850,7 +850,7 @@ static inline void zcvid_pim_solve_tile_quadtree(const uint32_t cell_sse[16][8],
 }
 
 static inline void zcvid_pim_solve_tile_weil16(const zcvid_pim_weil_table_t *wt,
-                                               const uint32_t cell_sse[16][8], int K,
+                                               uint32_t cell_sse[16][8], int K,
                                                const zcvid_pim_mv_t *pool, zcvid_pim_mv_t tile_mv,
                                                double lambda, zcvid_pim_part_blk_t out_blks[16],
                                                int *out_nblks) {

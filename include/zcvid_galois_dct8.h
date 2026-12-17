@@ -268,7 +268,7 @@ static inline void zc_g2d_h3_6mul_i64(int64_t p0, int64_t p1, int64_t p2, int64_
 }
 
 /* 27-mul 2D Odd(1,3,5,7) x Odd(1,3,5,7): computes M_odd * M[4][4] * M_odd^T */
-static inline void zc_g2d_odd2d_27mul_i32(const int32_t m[4][4], int32_t out[4][4]) {
+static inline void zc_g2d_odd2d_27mul_i32(int32_t m[4][4], int32_t out[4][4]) {
     /* Rader permutation on rows (X) and cols (Y) */
     int32_t f00 = m[0][0], f01 = m[2][0], f02 = m[3][0], f03 = m[1][0];
     int32_t f10 = m[0][2], f11 = m[2][2], f12 = m[3][2], f13 = m[1][2];
@@ -325,7 +325,7 @@ static inline void zc_g2d_odd2d_27mul_i32(const int32_t m[4][4], int32_t out[4][
     }
 }
 
-static inline void zc_g2d_odd2d_27mul_i64(const int64_t m[4][4], int64_t out[4][4]) {
+static inline void zc_g2d_odd2d_27mul_i64(int64_t m[4][4], int64_t out[4][4]) {
     int64_t f00 = m[0][0], f01 = m[2][0], f02 = m[3][0], f03 = m[1][0];
     int64_t f10 = m[0][2], f11 = m[2][2], f12 = m[3][2], f13 = m[1][2];
     int64_t f20 = m[0][3], f21 = m[2][3], f22 = m[3][3], f23 = m[1][3];
@@ -382,9 +382,9 @@ static inline void zc_g2d_odd2d_27mul_i64(const int64_t m[4][4], int64_t out[4][
 /* Core 116-mul blockdiag(M_dc, M_even, M_odd) (x) blockdiag(M_dc, M_even, M_odd)
  * over int64_t (0 overflows for any |b| < 2^45). */
 static inline void zc_g2d_core_116mul_i64(
-    const int64_t ee[2][2], const int64_t dc_ev[2][2], const int64_t ev_dc[2][2],
-    const int64_t ev_ev[2][2], const int64_t dc_odd[2][4], const int64_t odd_dc[4][2],
-    const int64_t ev_odd[2][4], const int64_t odd_ev[4][2], const int64_t odd_odd[4][4],
+    int64_t ee[2][2], int64_t dc_ev[2][2], int64_t ev_dc[2][2],
+    int64_t ev_ev[2][2], int64_t dc_odd[2][4], int64_t odd_dc[4][2],
+    int64_t ev_odd[2][4], int64_t odd_ev[4][2], int64_t odd_odd[4][4],
     int64_t out[64]) {
     static const uint8_t k_dc[2] = {0U, 4U};
     static const uint8_t k_ev[2] = {2U, 6U};
@@ -857,9 +857,9 @@ static inline void zc_g2d_poly4_neg_mul9_8x_avx2(
 
 /* Shared 8-lane batched Galois core (zero 8x8 matrix transpose!) */
 static inline void zc_g2d_core_116mul_avx2(
-    const int32_t ee[2][2], const int32_t dc_ev[2][2], const int32_t ev_dc[2][2],
-    const int32_t ev_ev[2][2], const int32_t dc_odd[2][4], const int32_t odd_dc[4][2],
-    const int32_t ev_odd[2][4], const int32_t odd_ev[4][2], const int32_t odd_odd[4][4],
+    int32_t ee[2][2], int32_t dc_ev[2][2], int32_t ev_dc[2][2],
+    int32_t ev_ev[2][2], int32_t dc_odd[2][4], int32_t odd_dc[4][2],
+    int32_t ev_odd[2][4], int32_t odd_ev[4][2], int32_t odd_odd[4][4],
     int32_t out[64]) {
     static const uint8_t k_dc[2] = {0U, 4U};
     static const uint8_t k_od[4] = {1U, 3U, 5U, 7U};
@@ -1160,9 +1160,9 @@ static inline void zc_g2d_poly4_neg_mul9_4x_neon(
 }
 
 static inline void zc_g2d_core_116mul_neon(
-    const int32_t ee[2][2], const int32_t dc_ev[2][2], const int32_t ev_dc[2][2],
-    const int32_t ev_ev[2][2], const int32_t dc_odd[2][4], const int32_t odd_dc[4][2],
-    const int32_t ev_odd[2][4], const int32_t odd_ev[4][2], const int32_t odd_odd[4][4],
+    int32_t ee[2][2], int32_t dc_ev[2][2], int32_t ev_dc[2][2],
+    int32_t ev_ev[2][2], int32_t dc_odd[2][4], int32_t odd_dc[4][2],
+    int32_t ev_odd[2][4], int32_t odd_ev[4][2], int32_t odd_odd[4][4],
     int32_t out[64]) {
     static const uint8_t k_dc[2] = {0U, 4U};
     static const uint8_t k_od[4] = {1U, 3U, 5U, 7U};
