@@ -159,6 +159,94 @@ int main(void) {
     printf("    1D-OT 17-knot LUT (17 B)   : %.2f dB (+%.2f dB)\n", psnr_g_ot17, psnr_g_ot17 - psnr_g_raw);
     printf("    JDIT L2-opt LUT (256 B)    : %.2f dB (+%.2f dB) | %.3f ms (0 div!)\n", psnr_g_l2, psnr_g_l2 - psnr_g_raw, t1 - t0);
 
+    /* 5. BLIND global affine Q16 estimator on zoom+pan (NO oracle matrix!) */
+    gen_smooth_textured(src, W, H, 118, 122, 256);
+    gen_smooth_textured(dst, W, H, 134, 130, 200);
+    zcvid_jdit_affine_q16_t est, est2;
+    t0 = now_ms();
+    uint32_t inl = zcvid_jdit_estimate_global_affine_q16(src, dst, W, H, 32, &est);
+    t1 = now_ms();
+    uint8_t wire24[24];
+    size_t wl = zcvid_jdit_serialize_affine(&est, wire24, sizeof(wire24));
+    if (wl != 24u || zcvid_jdit_deserialize_affine(wire24, wl, &est2) != 0) return 1;
+    zcvid_jdit_apply_frame(src, pred_jg, W, H, &est2, id_lut);
+    double psnr_blind = calc_psnr(pred_jg, dst, N);
+    printf("[5] BLIND zoom+pan (256x256, 24 B wire, 0 oracle, inliers=%u):\n", inl);
+    printf("    est=(a=%d b=%d c=%d d=%d tx=%d ty=%d) | %.2f dB (+%.2f dB vs raw) | est=%.3f ms\n",
+           est.a, est.b, est.c, est.d, est.tx, est.ty, psnr_blind, psnr_blind - psnr_raw, t1 - t0);
+
+    /* 6. BLIND rotation (~4 deg) + pan (cross-axis b != 0, c != 0 recovered from pixels!) */
+    {
+        /* cos(4 deg) ~= 0.99756 (65376), sin(4 deg) ~= 0.06976 (4572) */
+        zcvid_jdit_affine_q16_t true_rot = {
+            65376, -4572, 4572, 65376,
+            (6 * 65536) + (4572 * 128),
+            (-4 * 65536) - (4572 * 128)
+        };
+        zcvid_jdit_apply_frame(src, dst, W, H, &true_rot, id_lut);
+        double pr_raw = calc_psnr(src, dst, N);
+        t0 = now_ms();
+        uint32_t inl_r = zcvid_jdit_estimate_global_affine_q16(src, dst, W, H, 24, &est);
+        t1 = now_ms();
+        zcvid_jdit_apply_frame(src, pred_jg, W, H, &est, id_lut);
+        double pr_est = calc_psnr(pred_jg, dst, N);
+        printf("[6] BLIND rotation 4deg + pan (256x256, inliers=%u):\n", inl_r);
+        printf("    raw=%.2f dB -> est=%.2f dB (+%.2f dB) | b=%d c=%d | est=%.3f ms\n",
+               pr_raw, pr_est, pr_est - pr_raw, est.b, est.c, t1 - t0);
+    }
+
+    /* 7. Mixed motion: zoom+pan background + static HUD overlay -> K=16 regional dict (4 bits/tile!) */
+    {
+        gen_smooth_textured(src, W, H, 118, 122, 256);
+        gen_smooth_textured(dst, W, H, 134, 130, 200);
+        /* Stamp identical crisp static HUD banner at top-left (0..96, 0..64) in both src & dst */
+        for (uint32_t y = 0; y < 64; ++y) {
+            for (uint32_t x = 0; x < 96; ++x) {
+                uint8_t hv = (uint8_t)(((x / 8u + y / 8u) & 1u) ? 235u : 25u);
+                src[(size_t)y * W + x] = hv;
+                dst[(size_t)y * W + x] = hv;
+            }
+        }
+        double pm_raw = calc_psnr(src, dst, N);
+
+        t0 = now_ms();
+        uint32_t inl_m = zcvid_jdit_estimate_global_affine_q16(src, dst, W, H, 32, &est);
+        zcvid_jdit_affine_q16_t dict[16];
+        zcvid_jdit_build_local_dict_k16(&est, W, H, dict);
+
+        zcvid_jdit_apply_frame(src, pred_jg, W, H, &est, id_lut);
+        double pm_glob = calc_psnr(pred_jg, dst, N);
+
+        uint32_t k_id_cnt = 0, k_glob_cnt = 0, k_other_cnt = 0;
+        const uint32_t TS = 32u;
+        uint32_t tiles = 0;
+        for (uint32_t ty = 0; ty < H; ty += TS) {
+            for (uint32_t tx = 0; tx < W; tx += TS) {
+                uint64_t berr = 0;
+                uint32_t best_k = zcvid_jdit_select_region_l1(src, dst, W, H, tx, ty, TS, TS,
+                                                              dict, 16u, id_lut, &berr);
+                if (best_k == 0u) k_id_cnt++;
+                else if (best_k == 1u) k_glob_cnt++;
+                else k_other_cnt++;
+                for (uint32_t y = ty; y < ty + TS; ++y) {
+                    for (uint32_t x = tx; x < tx + TS; ++x) {
+                        pred_jr[(size_t)y * W + x] =
+                            zcvid_jdit_predict_pixel(src, W, H, x, y, &dict[best_k], id_lut);
+                    }
+                }
+                tiles++;
+            }
+        }
+        t1 = now_ms();
+        double pm_reg = calc_psnr(pred_jr, dst, N);
+        size_t wire_reg = 24u + (tiles + 1u) / 2u; /* 24B global + 4 bits/region */
+        printf("[7] Mixed zoom+pan + static HUD (256x256, 32x32 K=16, inliers=%u):\n", inl_m);
+        printf("    raw=%.2f dB | blind global (24 B)=%.2f dB | K=16 reg (%zu B)=%.2f dB (+%.2f dB vs global!)\n",
+               pm_raw, pm_glob, wire_reg, pm_reg, pm_reg - pm_glob);
+        printf("    picks: id=%u | global=%u | tweak=%u | total enc+select=%.3f ms\n",
+               k_id_cnt, k_glob_cnt, k_other_cnt, t1 - t0);
+    }
+
     free(src); free(dst); free(pred_ot); free(pred_jg); free(pred_jr);
     free(sxs); free(sxd); free(sys); free(syd);
     printf("\n=== ALL JDIT PROOFS & BENCHMARKS PASSED ===\n");
