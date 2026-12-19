@@ -93,13 +93,14 @@ sanitize: tests/test_zcvid_packing.c tests/test_zcvid_codec.c tests/test_zcvid_p
 
 # Formal Lean 4 verification of the DCT8/2D Galois circuits, CLADM, Morgenstern & Tropical-Simplicial
 LEAN ?= lean
-test-lean: proofs/lean4/ZcvidCore.lean proofs/lean4/ZcvidCLADM.lean proofs/lean4/ZcvidDCT8Circuit.lean proofs/lean4/ZcvidGalois2D.lean proofs/lean4/ZcvidTropicalSimplicial.lean proofs/lean4/ZcvidHahnWeil.lean
+test-lean: proofs/lean4/ZcvidCore.lean proofs/lean4/ZcvidCLADM.lean proofs/lean4/ZcvidDCT8Circuit.lean proofs/lean4/ZcvidGalois2D.lean proofs/lean4/ZcvidTropicalSimplicial.lean proofs/lean4/ZcvidHahnWeil.lean proofs/lean4/ZcvidFourParadigms.lean
 	$(LEAN) proofs/lean4/ZcvidCore.lean
 	$(LEAN) proofs/lean4/ZcvidCLADM.lean
 	$(LEAN) proofs/lean4/ZcvidDCT8Circuit.lean
 	$(LEAN) proofs/lean4/ZcvidGalois2D.lean
 	$(LEAN) proofs/lean4/ZcvidTropicalSimplicial.lean
 	$(LEAN) proofs/lean4/ZcvidHahnWeil.lean
+	$(LEAN) proofs/lean4/ZcvidFourParadigms.lean
 
 # Token vs entropy-coded size on a real picture: make bench-image IMG=photo.pgm
 bench-image: tests/bench_image.c include/zcvid_codec.h include/zcvid_entropy.h include/protocol_zcvid.h
@@ -113,11 +114,19 @@ bench-latent: $(TARGET_LATENT)
 $(TARGET_LATENT): tests/bench_latent_hybrid.c include/zcvid_latent_hybrid.h include/zcvid_entropy.h include/zcvid_gpu_cpu_dec.h include/zcvid_galois_dct8.h include/zcvid_tropical_simplicial.h include/zcvid_parallel_intra_mv.h
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+# 4-paradigm zero-float proof & benchmark suite
+TARGET_4P := tests/bench_and_prove_4paradigms$(EXE)
+bench-4p: $(TARGET_4P)
+	$(if $(filter Windows_NT,$(OS)),$(subst /,\,$(TARGET_4P)),./$(TARGET_4P))
+
+$(TARGET_4P): tests/bench_and_prove_4paradigms.c include/zcvid_causal_vm.h include/zcvid_ot_warp.h include/zcvid_rateless_iv.h include/zcvid_st_grammar.h include/zcvid_entropy.h include/zcvid_latent_hybrid.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 clean:
 ifeq ($(OS),Windows_NT)
-	@for %%f in ($(subst /,\,$(TARGET_PACKING) $(TARGET_CODEC) $(TARGET_PROOFS) $(TARGET_SIMD) $(TARGET_LATENT) tests/test_zcvid_packing_san.exe tests/test_zcvid_codec_san.exe tests/test_zcvid_proofs_san.exe tests/test_zcvid_simd_parity_san.exe tests/bench_image.exe)) do @if exist "%%f" del /Q /F "%%f"
+	@for %%f in ($(subst /,\,$(TARGET_PACKING) $(TARGET_CODEC) $(TARGET_PROOFS) $(TARGET_SIMD) $(TARGET_LATENT) $(TARGET_4P) tests/test_zcvid_packing_san.exe tests/test_zcvid_codec_san.exe tests/test_zcvid_proofs_san.exe tests/test_zcvid_simd_parity_san.exe tests/bench_image.exe)) do @if exist "%%f" del /Q /F "%%f"
 else
-	$(RM) $(TARGET_PACKING) $(TARGET_CODEC) $(TARGET_PROOFS) $(TARGET_SIMD) $(TARGET_LATENT) tests/test_zcvid_packing_san tests/test_zcvid_codec_san tests/test_zcvid_proofs_san tests/test_zcvid_simd_parity_san tests/bench_image
+	$(RM) $(TARGET_PACKING) $(TARGET_CODEC) $(TARGET_PROOFS) $(TARGET_SIMD) $(TARGET_LATENT) $(TARGET_4P) tests/test_zcvid_packing_san tests/test_zcvid_codec_san tests/test_zcvid_proofs_san tests/test_zcvid_simd_parity_san tests/bench_image
 endif
 
 .PHONY: all test test-lean sanitize bench-image bench-latent clean
